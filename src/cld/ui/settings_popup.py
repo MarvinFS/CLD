@@ -134,7 +134,7 @@ class SettingsPopup:
         self._window.attributes("-topmost", True)
 
         # Calculate position (above parent, centered)
-        width, height = 300, 220
+        width, height = 300, 252
         px = self._parent.winfo_x()
         py = self._parent.winfo_y()
         pw = self._parent.winfo_width()
@@ -142,9 +142,14 @@ class SettingsPopup:
         x = px + (pw - width) // 2
         y = py - height - 10  # 10px gap above overlay
 
-        # Ensure on screen
-        if y < 10:
+        # Clamp within virtual multi-monitor bounds (supports negative monitor coordinates)
+        from cld.ui.overlay import _get_virtual_screen_bounds
+
+        v_left, v_top, v_right, v_bottom = _get_virtual_screen_bounds(self._parent)
+        if y < v_top + 10:
             y = py + self._parent.winfo_height() + 10  # Below if no room above
+        x = max(v_left + 4, min(x, v_right - width - 4))
+        y = max(v_top + 4, min(y, v_bottom - height - 4))
 
         self._window.geometry(f"{width}x{height}+{x}+{y}")
 
@@ -192,6 +197,12 @@ class SettingsPopup:
             "Hotkey Enabled",
             self._config.activation.enabled,
             self._on_hotkey_enabled_change,
+        )
+        self._add_toggle(
+            settings_frame,
+            "Live Typing",
+            self._config.engine.live_typing,
+            self._on_live_typing_change,
         )
         self._add_toggle(
             settings_frame,
@@ -265,6 +276,12 @@ class SettingsPopup:
         """Handle hotkey enabled toggle."""
         updated = copy.deepcopy(self._config)
         updated.activation.enabled = value
+        self._apply_change(updated)
+
+    def _on_live_typing_change(self, value: bool):
+        """Handle live typing toggle."""
+        updated = copy.deepcopy(self._config)
+        updated.engine.live_typing = value
         self._apply_change(updated)
 
     def _on_sound_effects_change(self, value: bool):

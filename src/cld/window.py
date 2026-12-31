@@ -21,6 +21,8 @@ def _user32():
     user32.GetClassNameW.restype = ctypes.c_int
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -104,7 +106,8 @@ def _set_foreground(hwnd: int) -> bool:
         user32 = _user32()
         if not user32.IsWindow(hwnd):
             return False
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE only when minimized
         return bool(user32.SetForegroundWindow(hwnd))
     except Exception:
         _logger.debug("SetForegroundWindow failed for hwnd=%s", hwnd, exc_info=True)

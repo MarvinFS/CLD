@@ -174,6 +174,8 @@ class TrayIcon:
         on_settings: Optional[Callable[[], None]] = None,
         on_exit: Optional[Callable[[], None]] = None,
         on_about: Optional[Callable[[], None]] = None,
+        show_overlay_item: bool = True,
+        overlay_visible: bool = True,
     ):
         """Initialize the tray icon.
 
@@ -183,17 +185,21 @@ class TrayIcon:
             on_settings: Callback to open settings.
             on_exit: Callback to exit application.
             on_about: Callback to show about dialog.
+            show_overlay_item: Whether to include the Show/Hide Overlay menu item.
+            overlay_visible: Initial overlay visibility state.
         """
         self._on_show_overlay = on_show_overlay
         self._on_hide_overlay = on_hide_overlay
         self._on_settings = on_settings
         self._on_exit = on_exit
         self._on_about = on_about
+        self._show_overlay_item = show_overlay_item
 
         self._icon: Optional["pystray.Icon"] = None
         self._state = self.STATE_READY
-        self._overlay_visible = True
+        self._overlay_visible = overlay_visible
         self._running = False
+        self._lifecycle_lock = threading.RLock()
 
         # Icon images cache
         self._icons: dict[str, "Image.Image"] = {}
@@ -306,18 +312,23 @@ class TrayIcon:
 
     def _create_menu(self) -> "pystray.Menu":
         """Create the tray menu."""
-        return pystray.Menu(
-            pystray.MenuItem(
-                "Show Overlay" if not self._overlay_visible else "Hide Overlay",
-                self._toggle_overlay,
-                default=True,
-            ),
-            pystray.MenuItem("Settings...", self._open_settings),
+        items = []
+        if self._show_overlay_item:
+            items.append(
+                pystray.MenuItem(
+                    "Show Overlay" if not self._overlay_visible else "Hide Overlay",
+                    self._toggle_overlay,
+                    default=True,
+                )
+            )
+        items.extend([
+            pystray.MenuItem("Settings...", self._open_settings, default=not self._show_overlay_item),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("About CLD", self._show_about),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Exit", self._exit),
-        )
+        ])
+        return pystray.Menu(*items)
 
     def _toggle_overlay(self, icon=None, item=None):
         """Toggle overlay visibility."""
@@ -368,30 +379,31 @@ class TrayIcon:
             logger.warning("System tray not available")
             return False
 
-        if self._running:
-            return True
+        with self._lifecycle_lock:
+            if self._running:
+                return True
 
-        # Force-remove any ghost icons left over from previous Icon
-        # instances in this process (sleep/wake or crash-recovery leftovers).
-        _sweep_stale_tray_windows()
+            # Force-remove any ghost icons left over from previous Icon
+            # instances in this process (sleep/wake or crash-recovery leftovers).
+            _sweep_stale_tray_windows()
 
-        try:
-            self._icon = pystray.Icon(
-                name="CLD",
-                icon=self._get_icon(self._state),
-                title="CLD - Ready",
-                menu=self._create_menu(),
-            )
+            try:
+                self._icon = pystray.Icon(
+                    name="CLD",
+                    icon=self._get_icon(self._state),
+                    title="CLD - Ready",
+                    menu=self._create_menu(),
+                )
 
-            # Run detached so it doesn't block the main thread
-            self._icon.run_detached()
-            self._running = True
-            logger.info("Tray icon started")
-            return True
+                # Run detached so it doesn't block the main thread
+                self._icon.run_detached()
+                self._running = True
+                logger.info("Tray icon started")
+                return True
 
-        except Exception as e:
-            logger.error("Failed to start tray icon: %s", e)
-            return False
+            except Exception as e:
+                logger.error("Failed to start tray icon: %s", e)
+                return False
 
     def stop(self):
         """Stop the tray icon, with hard cleanup for sleep-wedged pystray.
@@ -405,40 +417,41 @@ class TrayIcon:
           2. Call pystray.Icon.stop() and give its thread up to 2s to drain.
           3. Force-remove via Shell_NotifyIcon(NIM_DELETE) regardless.
         """
-        icon = self._icon
-        self._icon = None
-        self._running = False
+        with self._lifecycle_lock:
+            icon = self._icon
+            self._icon = None
+            self._running = False
 
-        if icon is None:
-            return
+            if icon is None:
+                return
 
-        # Capture hwnds BEFORE we touch the icon - they may be cleared by
-        # pystray's cleanup if it succeeds, but we want them for our fallback
-        # if it doesn't.
-        hwnd = getattr(icon, "_hwnd", None) or 0
-        menu_hwnd = getattr(icon, "_menu_hwnd", None) or 0
-        worker = getattr(icon, "_thread", None)
+            # Capture hwnds BEFORE we touch the icon - they may be cleared by
+            # pystray's cleanup if it succeeds, but we want them for our fallback
+            # if it doesn't.
+            hwnd = getattr(icon, "_hwnd", None) or 0
+            menu_hwnd = getattr(icon, "_menu_hwnd", None) or 0
+            worker = getattr(icon, "_thread", None)
 
-        with _stale_lock:
-            if hwnd:
-                _stale_hwnds.add(int(hwnd))
-            if menu_hwnd:
-                _stale_hwnds.add(int(menu_hwnd))
+            with _stale_lock:
+                if hwnd:
+                    _stale_hwnds.add(int(hwnd))
+                if menu_hwnd:
+                    _stale_hwnds.add(int(menu_hwnd))
 
-        try:
-            icon.stop()
-        except Exception:
-            logger.warning("pystray Icon.stop() failed", exc_info=True)
+            try:
+                icon.stop()
+            except Exception:
+                logger.warning("pystray Icon.stop() failed", exc_info=True)
 
-        # Give pystray's mainloop thread a brief window to process WM_STOP
-        # and run its own NIM_DELETE / DestroyWindow. After the timeout we
-        # do it ourselves anyway - belt and suspenders.
-        if isinstance(worker, threading.Thread) and worker.is_alive() and \
-                worker.ident != threading.current_thread().ident:
-            worker.join(timeout=2.0)
+            # Give pystray's mainloop thread a brief window to process WM_STOP
+            # and run its own NIM_DELETE / DestroyWindow. After the timeout we
+            # do it ourselves anyway - belt and suspenders.
+            if isinstance(worker, threading.Thread) and worker.is_alive() and \
+                    worker.ident != threading.current_thread().ident:
+                worker.join(timeout=2.0)
 
-        # Force-cleanup whether pystray finished or not.
-        _sweep_stale_tray_windows()
+            # Force-cleanup whether pystray finished or not.
+            _sweep_stale_tray_windows()
 
     def restart(self):
         """Restart the tray icon (stop and start fresh).
@@ -446,10 +459,11 @@ class TrayIcon:
         Used to recover the tray icon after sleep/hibernate when Windows
         may fail to send WM_TASKBARCREATED to restore icons.
         """
-        logger.info("Restarting tray icon")
-        if self._running:
-            self.stop()
-        return self.start()
+        with self._lifecycle_lock:
+            logger.info("Restarting tray icon")
+            if self._running:
+                self.stop()
+            return self.start()
 
     def set_state(self, state: str):
         """Update the tray icon state.

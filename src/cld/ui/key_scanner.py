@@ -20,6 +20,9 @@ KEY_DISPLAY_NAMES = {
     "shift": "Shift (any)",
     "shift_l": "Left Shift",
     "shift_r": "Right Shift",
+    "cmd": "Win (any)",
+    "cmd_l": "Left Win",
+    "cmd_r": "Right Win",
     "space": "Space",
     "tab": "Tab",
     "caps_lock": "Caps Lock",
@@ -291,6 +294,14 @@ class KeyScanner:
             return "shift_l"
         if name_lower == "shift":
             return "shift"
+
+        # Windows / Super keys - map to pynput Key.cmd* names
+        if name_lower in ("left windows", "left win", "left command"):
+            return "cmd_l"
+        if name_lower in ("right windows", "right win", "right command"):
+            return "cmd_r"
+        if name_lower in ("windows", "win", "command", "meta"):
+            return "cmd"
 
         return name_lower.replace(" ", "_")
 

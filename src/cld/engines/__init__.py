@@ -22,10 +22,10 @@ class Stream(Protocol):
 class STTEngine(Protocol):
     """Protocol for STT engines (the engine lifecycle contract).
 
-    All engines (WhisperEngine, NemotronEngine) implement these. The daemon
-    drives the lifecycle: ``is_available`` -> ``load_model`` -> ``transcribe``
-    (repeatedly) -> ``unload_model``. ``get_last_error`` surfaces the reason
-    for a failed ``load_model``/``transcribe`` to the UI.
+    GigaAMEngine implements these methods. The daemon drives the lifecycle:
+    ``is_available`` -> ``load_model`` -> ``transcribe`` (repeatedly) ->
+    ``unload_model``. ``get_last_error`` surfaces the reason for a failed
+    ``load_model``/``transcribe`` to the UI.
     """
 
     def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:

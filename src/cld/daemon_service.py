@@ -6,8 +6,10 @@ import copy
 import logging
 import os
 import queue
+import re
 import threading
 import time
+from collections import deque
 from dataclasses import asdict
 from typing import Callable, Optional
 
@@ -20,6 +22,7 @@ from cld.keyboard import _output_via_clipboard, live_typer, output_text, release
 from cld.recorder import AudioRecorder, RecorderConfig
 from cld.runtime import apply_dark_title_bar
 from cld.sounds import play_sound
+from cld.vad import VadGate, has_speech
 from cld.window import get_active_window, WindowInfo
 from cld.model_manager import ModelManager
 
@@ -53,24 +56,56 @@ except ImportError:
     _MODEL_DIALOG_AVAILABLE = False
 
 
-# Whisper's own tokens for non-speech audio.
-_WHISPER_ARTIFACTS = {
-    "[BLANK_AUDIO]", "[MUSIC]", "[APPLAUSE]", "[LAUGHTER]",
-    "(BLANK_AUDIO)", "(MUSIC)", "(APPLAUSE)", "(LAUGHTER)",
-    "[inaudible]", "(inaudible)", "[silence]", "(silence)",
-}
+# Non-speech stage directions / blank tokens emitted by Whisper on noise or pauses.
+_BRACKET_OR_STAR_TOKEN_RE = re.compile(r"^(?:\[[^\[\]]+\]|\*[^*]+\*)$")
+_PAREN_STAGE_DIRECTION_RE = re.compile(
+    r"^\(\s*(?:"
+    r"blank[_ ]audio|music|applause|laughter|laughs|laughing|inaudible|silence|"
+    r"sigh|sighs|sighing|cough|coughs|coughing|clears throat|cheering|static|"
+    r"wind|noise|background noise|bell|beep|buzz|click|footsteps|groans|gasps|"
+    r"sniffs|panting|yawning|humming|whistling|singing|foreign language|"
+    r"speaking [a-z ]+"
+    r")\s*\)[.,!?]*$",
+    re.IGNORECASE,
+)
 
 
 # Shorter recordings are accidental taps and give no text.
 _MIN_RECORDING_S = 0.2
 
 
+def _is_non_speech_chunk(token: str) -> bool:
+    stripped = token.strip()
+    if not stripped:
+        return True
+    core = stripped.rstrip(".,!?;:")
+    return bool(
+        _BRACKET_OR_STAR_TOKEN_RE.match(core)
+        or _PAREN_STAGE_DIRECTION_RE.match(stripped)
+    )
+
+
 def _speech_only(text: str) -> str:
-    """The transcription, or "" when it is only one of Whisper's non-speech tokens."""
+    """Return transcribed speech, stripping non-speech tokens and punctuation-only hallucinations."""
     text = text.strip()
-    if text in _WHISPER_ARTIFACTS or (text.startswith("[") and text.endswith("]")):
+    if not text:
         return ""
-    return text
+    if _is_non_speech_chunk(text):
+        return ""
+
+    # Strip leading/trailing bracketed/asterisk/stage-direction annotations
+    # (including repeated sequences like "[BLANK_AUDIO] [BLANK_AUDIO]").
+    tokens = re.findall(r"\[[^\[\]]+\]|\([^()]+\)|\*[^*]+\*|\S+", text)
+    while tokens and _is_non_speech_chunk(tokens[0]):
+        tokens.pop(0)
+    while tokens and _is_non_speech_chunk(tokens[-1]):
+        tokens.pop()
+
+    cleaned = " ".join(t.strip() for t in tokens if t.strip()).strip()
+    # Reject lone punctuation hallucinations such as "." or "..." with no alphanumeric content.
+    if not any(ch.isalnum() for ch in cleaned):
+        return ""
+    return cleaned
 
 
 class STTDaemon:
@@ -130,6 +165,7 @@ class STTDaemon:
         # callback queue + Ctrl+Shift+Space hotkey listener restart).
         self._resume_lock = threading.Lock()
         self._resume_in_progress = False
+        self._last_setup_selected_model: Optional[str] = None
 
     def _init_components(self) -> bool:
         """Initialize all components.
@@ -198,6 +234,14 @@ class STTDaemon:
                 self._overlay.set_state(state)
             except Exception:
                 self._logger.debug("Failed to update overlay state", exc_info=True)
+
+    def _set_overlay_live_text(self, committed: str, tentative: str) -> None:
+        """Push live committed + tentative transcript preview to the floating overlay."""
+        if self._overlay and hasattr(self._overlay, "set_live_text"):
+            try:
+                self._overlay.set_live_text(committed, tentative)
+            except Exception:
+                self._logger.debug("Failed to update overlay live preview", exc_info=True)
 
     def _update_tray_safe(self, state: str) -> None:
         """Update tray from main thread only."""
@@ -320,48 +364,95 @@ class STTDaemon:
             self._print_status("◐ Transcribing...")
         live.put(("end", audio))
 
+    @staticmethod
+    def _apply_typer_update(typer, text: str, append_only: bool) -> None:
+        """Invoke typer.update with append_only when supported (compatible with test doubles)."""
+        try:
+            typer.update(text, append_only=append_only)
+        except TypeError:
+            typer.update(text)
+
     def _live_loop(self, live: queue.Queue, stream, typer, window_info: Optional[WindowInfo]) -> None:
         """Feed the recording to the stream as it arrives and keep the typed text in step."""
         typing = True
+        stable_mode = getattr(self.config.engine, "live_typing_mode", "stable") == "stable"
+        vad_gate = VadGate(self.config.sample_rate)
+        # Keep ~500 ms of rolling audio before VAD triggers so speech onset is never clipped,
+        # while preventing silent holds from feeding room noise into live decoding.
+        pre_speech: deque[np.ndarray] = deque(maxlen=8)
+        self._set_overlay_live_text("", "")
         try:
             while True:
                 items = [live.get()]
                 while not live.empty():
                     items.append(live.get_nowait())
+                if typing and hasattr(typer, "poll_caret_guard"):
+                    try:
+                        typer.poll_caret_guard()
+                    except Exception:
+                        self._logger.debug("Caret guard poll failed", exc_info=True)
                 chunks = [c for c in items if not isinstance(c, tuple)]
                 if chunks and stream is not None:
-                    try:
-                        committed, tentative = stream.feed(np.concatenate(chunks))
-                    except Exception:
-                        self._logger.exception("Live transcription failed; transcribing after the recording")
-                        if hasattr(stream, "close"):
-                            stream.close()
-                        stream = None
-                    else:
-                        if typing:
-                            try:
-                                typer.update(" ".join(p for p in (committed, tentative) if p))
-                            except OSError as e:
-                                self._logger.warning("Live typing stopped: %s", e)
-                                typing = False
+                    feed_parts: list[np.ndarray] = []
+                    for c in chunks:
+                        if vad_gate.speech_detected:
+                            feed_parts.append(c)
+                        else:
+                            pre_speech.append(c)
+                            if vad_gate.accept(c):
+                                feed_parts.extend(pre_speech)
+                                pre_speech.clear()
+                    if feed_parts:
+                        try:
+                            raw_committed, raw_tentative = stream.feed(np.concatenate(feed_parts))
+                        except Exception:
+                            self._logger.exception("Live transcription failed; transcribing after the recording")
+                            if hasattr(stream, "close"):
+                                stream.close()
+                            stream = None
+                        else:
+                            committed = _speech_only(raw_committed)
+                            tentative = _speech_only(raw_tentative)
+                            self._set_overlay_live_text(committed, tentative)
+                            if typing:
+                                editor_text = (
+                                    committed
+                                    if stable_mode
+                                    else " ".join(p for p in (committed, tentative) if p)
+                                )
+                                if editor_text or not stable_mode:
+                                    try:
+                                        self._apply_typer_update(
+                                            typer, editor_text, append_only=stable_mode
+                                        )
+                                    except OSError as e:
+                                        self._logger.warning("Live typing stopped: %s", e)
+                                        typing = False
                 if isinstance(items[-1], tuple):
                     break
             audio = items[-1][1]
             if audio is None:
                 if stream is not None and hasattr(stream, "close"):
                     stream.close()
+                self._set_overlay_live_text("", "")
                 return
-            # finish() runs even for a tap too short to keep, since it also winds the stream down.
             too_short = len(audio) < int(_MIN_RECORDING_S * self.config.sample_rate)
-            if stream is not None:
-                text = stream.finish()
+            speech_present = not too_short and (
+                vad_gate.flush() or has_speech(audio, self.config.sample_rate)
+            )
+            if not speech_present:
+                if stream is not None and hasattr(stream, "close"):
+                    stream.close()
+                text = ""
+            elif stream is not None:
+                text = _speech_only(stream.finish())
             else:
-                text = "" if too_short else self._engine.transcribe(audio, self.config.sample_rate)
-            text = "" if too_short else _speech_only(text)
+                text = _speech_only(self._engine.transcribe(audio, self.config.sample_rate))
+            self._set_overlay_live_text(text, "")
             self._logger.info("Live typing final text: %r", text)
             if typing:
                 try:
-                    typer.update(text)
+                    self._apply_typer_update(typer, text, append_only=stable_mode)
                 except OSError as e:
                     self._logger.warning("Final live typing failed: %s", e)
                     typing = False
@@ -443,6 +534,13 @@ class STTDaemon:
         """Perform transcription in background thread."""
         try:
             if not self._engine:
+                return
+
+            if not has_speech(audio, self.config.sample_rate):
+                self._logger.debug("Silero VAD detected no speech; skipping transcription")
+                self._print_status("○ No speech detected")
+                if self.config.sound_effects:
+                    play_sound("warning")
                 return
 
             text = _speech_only(self._engine.transcribe(audio, self.config.sample_rate))
@@ -547,8 +645,8 @@ class STTDaemon:
             self._hotkey.stop()
 
     def _restore_hotkey(self):
-        """Restore the hotkey listener after key scanning."""
-        if self._hotkey and not self._hotkey.is_running():
+        """Restore the hotkey listener after key scanning if activation is enabled."""
+        if self._hotkey and not self._hotkey.is_running() and self.config.activation.enabled:
             self._logger.info("Restoring hotkey listener")
             self._hotkey.start()
 
@@ -558,6 +656,8 @@ class STTDaemon:
 
     def _on_hide_overlay(self):
         """Called when 'Hide Overlay' is clicked in popup."""
+        if self._settings_popup and self._settings_popup.is_visible():
+            self._settings_popup.hide()
         if self._overlay:
             self._overlay.hide()
             if self._tray:
@@ -586,8 +686,25 @@ class STTDaemon:
         self._logger.info("Configuration change requested")
         new_config = new_config.validate()
         old_device = self.config.recording.input_device
+        hotkey_changed = (
+            self.config.hotkey != new_config.hotkey
+            or self.config.mode != new_config.mode
+            or self.config.activation.enabled != new_config.activation.enabled
+        )
+        engine_changed = self._engine_config_differs(self.config, new_config)
 
-        if self._engine_config_differs(self.config, new_config):
+        # Cancel any active recording before replacing the engine or hotkey listener
+        # so push-to-talk release events cannot get orphaned on the old listener.
+        if (hotkey_changed or engine_changed) and self._recording:
+            with self._lock:
+                if self._recording:
+                    self._recording = False
+                    if self._recorder:
+                        self._recorder.stop()
+                    self._end_live(None)
+                    self._print_status("✓ Ready")
+
+        if engine_changed:
             if not self._switch_engine(new_config):
                 # Keep old engine + old config. Restart hotkey with the still
                 # unchanged config so the listener stays alive.
@@ -621,8 +738,9 @@ class STTDaemon:
         """True if any engine-affecting field changed (requires rebuild)."""
         old_d = asdict(old.engine)
         new_d = asdict(new.engine)
-        old_d.pop("live_typing", None)
-        new_d.pop("live_typing", None)
+        for live_only_key in ("live_typing", "live_typing_mode"):
+            old_d.pop(live_only_key, None)
+            new_d.pop(live_only_key, None)
         return old_d != new_d
 
     def _restart_hotkey(self) -> None:
@@ -639,7 +757,7 @@ class STTDaemon:
         if self.config.activation.enabled:
             self._hotkey.start()
 
-    _ENGINE_LABELS = {"whisper": "Whisper", "nemotron": "Nemotron"}
+    _ENGINE_LABELS = {"gigaam": "GigaAM v2"}
 
     def _notify(self, message: str, title: str = "CLD") -> None:
         """Best-effort tray balloon. No-op if the tray isn't up.
@@ -656,10 +774,7 @@ class STTDaemon:
         loaded and active and nothing is persisted.
         """
         engine_type = new_config.engine.type
-        model_name = (
-            new_config.engine.nemotron_model if engine_type == "nemotron"
-            else new_config.engine.whisper_model
-        )
+        model_name = new_config.engine.model
 
         # 1. Ensure the new engine's model is installed; offer download first.
         mm = ModelManager()
@@ -667,12 +782,18 @@ class STTDaemon:
             self._logger.info(
                 "Model %s/%s not installed; offering setup dialog", engine_type, model_name
             )
+            self._last_setup_selected_model = None
             if not self._show_model_setup_dialog(
                 mm, engine=engine_type, model_name=model_name, persist=False,
                 parent=self._active_tk_parent(),
             ):
                 self._logger.warning("Model not installed; aborting engine switch")
                 return False
+            chosen = self._last_setup_selected_model
+            if chosen and chosen != model_name:
+                model_name = chosen
+                new_config.engine.model = chosen
+                new_config = new_config.validate()
 
         # 2. Build the new engine.
         try:
@@ -733,6 +854,8 @@ class STTDaemon:
     def _on_tray_hide_overlay(self):
         """Hide the overlay from tray menu."""
         def do_hide():
+            if self._settings_popup and self._settings_popup.is_visible():
+                self._settings_popup.hide()
             if self._overlay:
                 self._overlay.hide()
                 if self._tray:
@@ -840,7 +963,7 @@ class STTDaemon:
             # Description
             tk.Label(
                 content,
-                text="Local multilingual speech-to-text\nPowered by Nemotron and Whisper",
+                text="Local multilingual speech-to-text\nPowered by GigaAM v2 and Silero VAD",
                 font=("Segoe UI", 10),
                 fg=text_dim,
                 bg=bg,
@@ -1072,13 +1195,18 @@ class STTDaemon:
 
     def _do_power_resume(self):
         """Run resume recovery on a worker thread. See _on_power_resume."""
+        self._suspended = True
         try:
-            self._suspended = False
-
             # If suspend callback was missed (common - Windows suspends before
-            # tkinter processes the after() callback), do the suspend cleanup
-            # now. Model must be unloaded before any access to avoid Vulkan
-            # segfaults on stale GPU handles.
+            # tkinter processes messages), cancel any recording and free stale
+            # GPU/Vulkan handles before re-initializing components.
+            with self._lock:
+                if self._recording:
+                    self._recording = False
+                    if self._recorder:
+                        self._recorder.stop()
+                    self._end_live(None)
+
             if self._engine and hasattr(self._engine, 'unload_model'):
                 try:
                     self._engine.unload_model()
@@ -1095,10 +1223,17 @@ class STTDaemon:
                 except Exception:
                     self._logger.error("Audio recovery failed during resume", exc_info=True)
 
-            # 2. Hotkey recovery: restart pynput listener, then probe it.
-            # Without the liveness probe the listener can be "started" but
-            # already dead (pynput's thread silently exits on some sleep
-            # transitions), leaving Ctrl+Shift+Space inert.
+            # 2. Reload STT model BEFORE re-enabling hotkeys so immediate post-wake
+            # dictation finds a live engine and never races model reload.
+            if self._engine and hasattr(self._engine, 'load_model'):
+                try:
+                    self._logger.info("Reloading STT model after resume")
+                    if not self._engine.load_model():
+                        self._logger.error("Failed to reload STT model after resume")
+                except Exception:
+                    self._logger.error("Model reload failed during resume", exc_info=True)
+
+            # 3. Hotkey recovery: restart pynput listener, then probe it.
             # Honour config.activation.enabled here so toggling the setting
             # off doesn't get silently re-enabled on every wake.
             if self._hotkey:
@@ -1125,15 +1260,6 @@ class STTDaemon:
                 except Exception:
                     self._logger.error("Hotkey recovery failed during resume", exc_info=True)
 
-            # 3. Reload whisper model (Vulkan GPU context was freed on suspend)
-            if self._engine and hasattr(self._engine, 'load_model'):
-                try:
-                    self._logger.info("Reloading STT model after resume")
-                    if not self._engine.load_model():
-                        self._logger.error("Failed to reload STT model after resume")
-                except Exception:
-                    self._logger.error("Model reload failed during resume", exc_info=True)
-
             # 4. Tray recovery - hardened stop()/start() now force-removes
             # ghost icons via Shell_NotifyIcon(NIM_DELETE) even when
             # pystray's mainloop thread is wedged.
@@ -1146,19 +1272,18 @@ class STTDaemon:
             # 5. Reset overlay recreation counter
             self._overlay_recreate_attempts = 0
 
-            # 6. Update status
+            # 6. Accept new recordings and update status
+            self._suspended = False
             self._print_status("Ready")
             self._logger.info("Resume recovery complete")
         finally:
+            self._suspended = False
             with self._resume_lock:
                 self._resume_in_progress = False
 
     def _active_model_name(self, engine: Optional[str] = None) -> str:
-        """Resolve the active model name for the given (or current) engine."""
-        engine = engine or self.config.engine.type
-        if engine == "nemotron":
-            return self.config.engine.nemotron_model
-        return self.config.engine.whisper_model
+        """Resolve the active model name."""
+        return self.config.engine.model
 
     def _active_tk_parent(self):
         """Find a live Tk window to parent a nested dialog to.
@@ -1217,7 +1342,9 @@ class STTDaemon:
             persist_config=persist,
             parent=parent,
         )
-        return dialog.show()
+        ok = dialog.show()
+        self._last_setup_selected_model = dialog.selected_model
+        return ok
 
     def _print_manual_download_instructions(self, model_manager: ModelManager) -> None:
         """Print manual download instructions to console (engine-aware)."""
@@ -1345,6 +1472,8 @@ class STTDaemon:
                     on_settings=self._on_tray_settings_click,
                     on_exit=self._on_tray_exit,
                     on_about=self._on_tray_about_click,
+                    show_overlay_item=self._enable_overlay,
+                    overlay_visible=bool(self._enable_overlay and self.config.ui.show_on_startup),
                 )
                 self._tray.start()
             except Exception as e:

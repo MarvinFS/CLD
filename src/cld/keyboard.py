@@ -52,6 +52,15 @@ _VK_MASK = 0xE8
 _MODIFIER_VKS = (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)  # L/R Shift, Ctrl, Alt, Win
 _ALT_WIN_VKS = {0xA4, 0xA5, 0x5B, 0x5C}
 _EXTENDED_VKS = {0xA3, 0xA5, 0x5B, 0x5C}  # right Ctrl, right Alt, Win keys
+_MOUSE_BUTTON_VKS = (0x01, 0x02, 0x04)  # L, R, M mouse buttons for in-window caret guard
+_GA_ROOT = 2
+
+# Chunk large SendInput bursts into <= 32-event batches (~16 chars/backspaces) with brief
+# pacing so Windows' input queue and third-party WH_KEYBOARD_LL hooks (AutoHotkey,
+# PowerToys, software KVMs) never drop characters.
+_SENDINPUT_BATCH_EVENTS = 32
+_SENDINPUT_PACING_S = 0.006
+_TRAILING_PUNCT = ".,!?;:"
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -81,6 +90,12 @@ if sys.platform == "win32":
     ctypes.windll.user32.MapVirtualKeyW.restype = wintypes.UINT
     ctypes.windll.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     ctypes.windll.user32.GetAsyncKeyState.restype = ctypes.c_short
+    ctypes.windll.user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    ctypes.windll.user32.GetCursorPos.restype = wintypes.BOOL
+    ctypes.windll.user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    ctypes.windll.user32.WindowFromPoint.restype = wintypes.HWND
+    ctypes.windll.user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    ctypes.windll.user32.GetAncestor.restype = wintypes.HWND
 
 _ALT_WIN_KEY_NAMES = {"alt", "alt_l", "alt_r", "alt_gr", "cmd", "cmd_l", "cmd_r", "win", "meta"}
 
@@ -97,16 +112,43 @@ def _send_input(events) -> int:
 
 
 def _send_keys(keys) -> None:
-    """Send (vk, scan, flags) key events in one SendInput call, tagged as CLD's own."""
-    events = (_INPUT * len(keys))()
-    for event, (vk, scan, flags) in zip(events, keys):
-        event.type = _INPUT_KEYBOARD
-        event.ki.wVk, event.ki.wScan, event.ki.dwFlags = vk, scan, flags
-        event.ki.dwExtraInfo = CLD_INPUT_TAG
-    sent = _send_input(events)
-    if sent != len(events):
-        # Windows blocked the input (e.g. an elevated target window).
-        raise OSError(f"SendInput delivered {sent} of {len(events)} key events")
+    """Send (vk, scan, flags) key events in paced SendInput batches, tagged as CLD's own."""
+    if not keys:
+        return
+    n = len(keys)
+    batch_limit = max(4, _SENDINPUT_BATCH_EVENTS - (_SENDINPUT_BATCH_EVENTS % 2))
+    start = 0
+    total_sent = 0
+    while start < n:
+        end = min(start + batch_limit, n)
+        if end < n:
+            # Never split a key-down from its matching key-up.
+            if not (keys[end - 1][2] & _KEYEVENTF_KEYUP) and end > start + 1:
+                end -= 1
+            # Never split a UTF-16 high surrogate (0xD800..0xDBFF) from its low surrogate.
+            last_vk, last_scan, last_flags = keys[end - 1]
+            if (
+                last_vk == 0
+                and (last_flags & _KEYEVENTF_UNICODE)
+                and 0xD800 <= last_scan <= 0xDBFF
+                and end - start > 2
+            ):
+                end -= 2
+
+        chunk = keys[start:end]
+        events = (_INPUT * len(chunk))()
+        for event, (vk, scan, flags) in zip(events, chunk):
+            event.type = _INPUT_KEYBOARD
+            event.ki.wVk, event.ki.wScan, event.ki.dwFlags = vk, scan, flags
+            event.ki.dwExtraInfo = CLD_INPUT_TAG
+        sent = _send_input(events)
+        total_sent += sent
+        if sent != len(chunk):
+            # Windows blocked the input (e.g. an elevated target window via UIPI).
+            raise OSError(f"SendInput delivered {total_sent} of {n} key events")
+        start = end
+        if start < n and _SENDINPUT_PACING_S > 0:
+            time.sleep(_SENDINPUT_PACING_S)
 
 
 def _unicode_keys(text: str) -> list:
@@ -135,29 +177,161 @@ def release_modifiers() -> None:
         _send_keys(keys)
 
 
-class LiveTyper:
-    """Keeps the text typed into one window equal to a hypothesis that changes as the user speaks.
+def _click_targets_hwnd(target_hwnd: int) -> bool:
+    """Return True if the mouse cursor currently points inside ``target_hwnd``."""
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.windll.user32
+    pt = wintypes.POINT()
+    try:
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            hit = user32.WindowFromPoint(pt)
+            if hit:
+                root = user32.GetAncestor(hit, _GA_ROOT) or hit
+                return int(root) == int(target_hwnd)
+    except Exception:
+        pass
+    fg = user32.GetForegroundWindow()
+    return bool(fg and int(fg) == int(target_hwnd))
 
-    update() backspaces over the part that changed and types the new tail in one SendInput
-    call. It raises OSError when Windows blocks the input or another window has the focus,
-    so a click elsewhere never gets the backspaces.
+
+class LiveTyper:
+    """Keeps the text typed into one window aligned with a live streaming hypothesis.
+
+    - ``append_only=False`` ("inplace" mode): backspaces over only the changed tail of
+      the active segment and types the updated characters.
+    - ``append_only=True`` ("stable" mode): strictly append-only (0 ``VK_BACK`` events),
+      safe for terminals, TUIs, Vim, SSH, and IDE autocomplete.
+    - Polls physical mouse clicks so clicking elsewhere inside the *same* editor window
+      detaches the already-typed prefix instead of backspacing over surrounding text.
     """
 
     def __init__(self, hwnd: int):
         self.hwnd = hwnd
         self.typed = ""
+        self._logical_typed = ""
+        self._detached_text = ""
+        self._detached_words = 0
+        self._last_full_text = ""
+        self._mouse_down: set[int] = set()
+        self._init_mouse_guard()
 
-    def update(self, text: str) -> None:
-        if text == self.typed:
+    def _init_mouse_guard(self) -> None:
+        if sys.platform != "win32":
+            return
+        user32 = ctypes.windll.user32
+        for vk in _MOUSE_BUTTON_VKS:
+            state = user32.GetAsyncKeyState(vk)
+            if state & 0x8000:
+                self._mouse_down.add(vk)
+
+    def poll_caret_guard(self) -> bool:
+        """Detect an in-window mouse click that moved the caret and detach prior text."""
+        if sys.platform != "win32":
+            return False
+        user32 = ctypes.windll.user32
+        clicked = False
+        for vk in _MOUSE_BUTTON_VKS:
+            state = user32.GetAsyncKeyState(vk)
+            is_down = bool(state & 0x8000)
+            was_pressed = bool(state & 0x0001)
+            if (is_down or was_pressed) and vk not in self._mouse_down:
+                clicked = True
+            if is_down:
+                self._mouse_down.add(vk)
+            else:
+                self._mouse_down.discard(vk)
+
+        if clicked and (self.typed or self._logical_typed) and _click_targets_hwnd(self.hwnd):
+            self.detach_at_caret()
+            return True
+        return False
+
+    def detach_at_caret(self) -> None:
+        """Freeze already-typed words at the old caret so new speech types cleanly at the new caret."""
+        base = self._last_full_text or self._logical_typed or self.typed
+        self._detached_text = base
+        self._detached_words = len(base.split())
+        self.typed = ""
+        self._logical_typed = ""
+
+    def _active_tail(self, full_text: str) -> str:
+        if not self._detached_text and self._detached_words == 0:
+            return full_text
+        if self._detached_text and full_text.startswith(self._detached_text):
+            return full_text[len(self._detached_text) :].lstrip()
+        words = full_text.split()
+        if len(words) <= self._detached_words:
+            return ""
+        return " ".join(words[self._detached_words :])
+
+    def update(self, text: str, append_only: bool = False) -> None:
+        self.poll_caret_guard()
+        target = self._active_tail(text)
+
+        if append_only:
+            self._update_append_only(text, target)
+            return
+
+        if target == self.typed:
+            self._last_full_text = text
             return
         if ctypes.windll.user32.GetForegroundWindow() != self.hwnd:
             raise OSError("the target window lost the focus")
-        # ponytail: one backspace per code point; fine for dictated text, an emoji sequence
-        # or a combining mark may need another count in some editors.
-        keep = len(os.path.commonprefix([self.typed, text]))
-        back = [_vk_key(_VK_BACK, up) for _ in range(len(self.typed) - keep) for up in (0, _KEYEVENTF_KEYUP)]
-        _send_keys(back + _unicode_keys(text[keep:]))
-        self.typed = text
+        # One backspace per BMP code point; dictated speech consists of BMP text.
+        keep = len(os.path.commonprefix([self.typed, target]))
+        back = [
+            _vk_key(_VK_BACK, up)
+            for _ in range(len(self.typed) - keep)
+            for up in (0, _KEYEVENTF_KEYUP)
+        ]
+        _send_keys(back + _unicode_keys(target[keep:]))
+        self.typed = target
+        self._logical_typed = target
+        self._last_full_text = text
+
+    def _update_append_only(self, full_text: str, target: str) -> None:
+        if target == self._logical_typed:
+            self._last_full_text = full_text
+            return
+
+        delta = ""
+        new_logical = self._logical_typed
+        if target.startswith(self._logical_typed):
+            delta = target[len(self._logical_typed) :]
+            new_logical = target
+        else:
+            old_words = self._logical_typed.split()
+            new_words = target.split()
+            punct = ""
+            if old_words and len(new_words) >= len(old_words):
+                prev_last = old_words[-1]
+                aligned = new_words[len(old_words) - 1]
+                if aligned[-1:] in _TRAILING_PUNCT and prev_last[-1:] not in _TRAILING_PUNCT:
+                    punct = aligned[-1]
+            if len(new_words) > len(old_words):
+                tail_words = " ".join(new_words[len(old_words) :])
+                combined_prefix = self.typed + punct
+                sep = " " if combined_prefix and not combined_prefix.endswith(" ") else ""
+                delta = f"{punct}{sep}{tail_words}"
+                new_logical = target
+            elif len(new_words) == len(old_words) and punct:
+                delta = punct
+                new_logical = target
+            else:
+                self._last_full_text = full_text
+                return
+
+        if not delta:
+            self._logical_typed = new_logical
+            self._last_full_text = full_text
+            return
+        if ctypes.windll.user32.GetForegroundWindow() != self.hwnd:
+            raise OSError("the target window lost the focus")
+        _send_keys(_unicode_keys(delta))
+        self.typed += delta
+        self._logical_typed = new_logical
+        self._last_full_text = full_text
 
 
 def get_keyboard() -> Controller:
@@ -211,18 +385,25 @@ def _read_claude_code_window() -> Optional[int]:
         return None
 
 
+def _dismiss_hotkey_modifiers(config: Config) -> None:
+    """Safely mask and lift held Alt/Win modifiers without sending Escape."""
+    if _hotkey_has_alt_or_win(config):
+        try:
+            release_modifiers()
+        except OSError:
+            _logger.debug("Could not release modifiers before output", exc_info=True)
+
+
 def test_injection() -> bool:
-    """Test if keyboard injection works.
+    """Check whether keyboard injection is available in this environment.
 
-    WARNING: This function performs a real Shift key press/release to probe
-    the system's keyboard injection capability. The operation is instantaneous
-    but may briefly affect modifier state if called during user typing.
-
-    Results are cached for 5 minutes (_injection_cache_ttl) to minimize
-    probe frequency and reduce interference with normal keyboard use.
+    Avoids injecting synthetic Shift keystrokes (which can trigger Alt+Shift
+    keyboard-layout switches or interfere with active user input). UIPI
+    blocking on elevated target windows is detected per-window by ``_send_keys``
+    checking ``SendInput``'s return count and falling back to clipboard.
 
     Returns:
-        True if injection appears to work, False otherwise.
+        True if keyboard controller initialization succeeds, False otherwise.
     """
     global _injection_capable, _injection_checked_at
     now = time.monotonic()
@@ -240,10 +421,7 @@ def test_injection() -> bool:
         return _injection_capable
 
     try:
-        kb = get_keyboard()
-        # Try a simple key press/release
-        kb.press(Key.shift)
-        kb.release(Key.shift)
+        get_keyboard()
         _injection_capable = True
         _injection_checked_at = now
         return _injection_capable
@@ -322,6 +500,7 @@ def _output_via_injection(
         if claude_hwnd:
             _logger.debug("Attempting to focus Claude Code window (hwnd=%d)", claude_hwnd)
             if focus_window_by_hwnd(claude_hwnd):
+                _dismiss_hotkey_modifiers(config)
                 _type_unicode(text)
                 if config.sound_effects:
                     play_sound("complete")
@@ -338,12 +517,8 @@ def _output_via_injection(
             _logger.warning("Focus restore failed; falling back to clipboard")
             return _output_via_clipboard(text, config, window_info)
 
-        # Dismiss any menu bar that an Alt/Win hotkey release may have activated.
-        if _hotkey_has_alt_or_win(config):
-            kb = get_keyboard()
-            kb.press(Key.esc)
-            kb.release(Key.esc)
-            time.sleep(0.05)
+        # Mask and lift any held Alt/Win modifiers so they cannot activate menu bars.
+        _dismiss_hotkey_modifiers(config)
 
         # Type the text
         _type_unicode(text)
@@ -416,11 +591,8 @@ def _output_via_clipboard(
             if focused:
                 try:
                     kb = get_keyboard()
-                    # Dismiss any menu bar an Alt/Win hotkey release may have activated.
-                    if _hotkey_has_alt_or_win(config):
-                        kb.press(Key.esc)
-                        kb.release(Key.esc)
-                        time.sleep(0.05)
+                    # Mask and lift any held Alt/Win modifiers without sending Escape.
+                    _dismiss_hotkey_modifiers(config)
                     with kb.pressed(Key.ctrl):
                         kb.press("v")
                         kb.release("v")
@@ -432,13 +604,14 @@ def _output_via_clipboard(
             play_sound("complete")
 
         # Restore the user's previous clipboard once Windows has had a
-        # moment to deliver the paste. If we didn't paste, leave our text
-        # on the clipboard so the user can paste it manually.
+        # moment to deliver the paste, unless the user copied something newer
+        # in the meantime. If we didn't paste, leave our text on the clipboard.
         if pasted and previous is not None and previous != text:
             def _restore_clipboard() -> None:
                 try:
                     time.sleep(0.4)
-                    pyperclip.copy(previous)
+                    if pyperclip.paste() == text:
+                        pyperclip.copy(previous)
                 except Exception:
                     _logger.debug("Failed to restore previous clipboard", exc_info=True)
             import threading

@@ -1,32 +1,43 @@
 # -*- mode: python ; coding: utf-8 -*-
-import glob
-import os
+import sys
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, copy_metadata
 
-# Collect pywhispercpp binaries
-site_packages = '.venv/Lib/site-packages'
-pywhispercpp_binaries = []
+# Resolve Tcl/Tk directories dynamically from the base Python installation.
+_tcl_root = Path(sys.base_prefix) / 'tcl'
+if not (_tcl_root / 'tcl8.6').exists():
+    _tcl_root = Path('C:/Program Files/Python312/tcl')
+tcltk_datas = []
+for _sub in ('tcl8.6', 'tk8.6'):
+    _p = _tcl_root / _sub
+    if _p.exists():
+        tcltk_datas.append((str(_p), f'tcl/{_sub}'))
 
-# Python extension
-for f in glob.glob(f'{site_packages}/_pywhispercpp*.pyd'):
-    pywhispercpp_binaries.append((f, '.'))
-
-# Core DLLs (whisper, ggml)
-for pattern in ['whisper*.dll', 'ggml*.dll']:
-    for f in glob.glob(f'{site_packages}/{pattern}'):
-        pywhispercpp_binaries.append((f, '.'))
-
-# onnxruntime (Nemotron engine) needs no entry here: pyinstaller-hooks-contrib's
-# hook-onnxruntime collects its DLLs from onnxruntime/capi.
+# Collect transcribe-cpp native provider DLLs + entry-point metadata.
+tcpp_binaries = collect_dynamic_libs('transcribe_cpp_native')
+tcpp_datas = (
+    collect_data_files('transcribe_cpp_native')
+    + copy_metadata('transcribe-cpp')
+    + copy_metadata('transcribe-cpp-native')
+)
 
 a = Analysis(
     ['src\\cld\\cli.py'],
     pathex=[],
-    binaries=pywhispercpp_binaries,
-    datas=[('sounds', 'sounds'), ('cld_icon.png', '.'), ('mic_256.png', '.'), ('C:/Program Files/Python312/tcl/tcl8.6', 'tcl/tcl8.6'), ('C:/Program Files/Python312/tcl/tk8.6', 'tcl/tk8.6'), ('.venv/Lib/site-packages/_sounddevice_data', '_sounddevice_data')],
-    hiddenimports=['pywhispercpp', 'pywhispercpp.model'],
+    binaries=tcpp_binaries,
+    datas=[
+        ('sounds', 'sounds'),
+        ('src/cld/assets/silero-vad-v6.2-F32.gguf', 'cld/assets'),
+        ('cld_icon.png', '.'),
+        ('mic_256.png', '.'),
+        *tcltk_datas,
+        ('.venv/Lib/site-packages/_sounddevice_data', '_sounddevice_data'),
+        *tcpp_datas,
+    ],
+    hiddenimports=['transcribe_cpp', 'transcribe_cpp_native'],
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=['pyi_rth_numpy.py', 'pyi_rth_tcltk.py', 'pyi_rth_pywhispercpp.py'],
+    runtime_hooks=['pyi_rth_numpy.py', 'pyi_rth_tcltk.py'],
     excludes=[],
     noarchive=False,
     optimize=0,
@@ -59,26 +70,23 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    # UPX must NOT touch the whisper.cpp / ggml-vulkan binaries:
-    # ggml-vulkan.dll embeds precompiled SPIR-V shader blobs whose
-    # internal layout UPX rewrites, producing 0xC0000005 access
-    # violations the moment whisper.cpp tries to load a Vulkan
-    # kernel after device enumeration. Without this exclusion
-    # ggml-vulkan.dll shrinks from ~55 MB to ~5 MB and the
-    # resulting exe crashes during model load.
+    # UPX must NOT touch transcribe.cpp / ggml-vulkan binaries (ggml-vulkan.dll
+    # embeds precompiled SPIR-V shader blobs that crash if rewritten by UPX).
     upx_exclude=[
+        'transcribe.dll',
         'ggml.dll',
         'ggml-base.dll',
-        'ggml-cpu.dll',
         'ggml-vulkan.dll',
-        'whisper.dll',
-        '_pywhispercpp.cp312-win_amd64.pyd',
+        'ggml-cpu-alderlake.dll',
+        'ggml-cpu-cannonlake.dll',
+        'ggml-cpu-cascadelake.dll',
+        'ggml-cpu-haswell.dll',
+        'ggml-cpu-icelake.dll',
+        'ggml-cpu-sandybridge.dll',
+        'ggml-cpu-skylakex.dll',
+        'ggml-cpu-sse42.dll',
+        'ggml-cpu-x64.dll',
         'vulkan-1.dll',
-        # onnxruntime native runtime (Nemotron). UPX corrupts large native
-        # ML runtimes - same crash class as ggml-vulkan.dll.
-        'onnxruntime.dll',
-        'onnxruntime_providers_shared.dll',
-        'onnxruntime_pybind11_state.pyd',
     ],
     name='CLD',
 )

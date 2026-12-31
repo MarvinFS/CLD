@@ -5,54 +5,75 @@ import logging
 import os
 import tempfile
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
+
+from cld.model_manager import DEFAULT_GIGAAM_MODEL, GIGAAM_MODELS
 
 logger = logging.getLogger(__name__)
 
 # Configuration schema version for migrations
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
 
-# Default Nemotron model (pinned in model_manager.NEMOTRON_MODELS).
-DEFAULT_NEMOTRON_MODEL = "nemotron-3.5-streaming-0.6b-1120ms-int8"
-
-# Nemotron language codes (mapped to the model's language prompt id).
-# "auto" lets the model detect; the rest are the 36 unique ISO codes (40 locales)
-# from the NVIDIA nemotron-3.5-asr-streaming-0.6b model card.
-NEMOTRON_LANGUAGES = (
-    "auto", "en", "es", "fr", "it", "pt", "nl", "de", "tr", "ru", "ar", "hi",
-    "ja", "ko", "vi", "uk", "pl", "sv", "cs", "nb", "da", "bg", "fi", "hr",
-    "sk", "zh", "hu", "ro", "et", "el", "lt", "lv", "mt", "sl", "he", "th", "nn",
+# GigaAM Multilingual v2 supported language codes ("auto" + 21 ISO codes).
+# Note: GigaAM Multilingual v2 does NOT include Ukrainian ("uk").
+GIGAAM_LANGUAGES = (
+    "auto",
+    "ru",
+    "en",
+    "ro",
+    "de",
+    "es",
+    "fr",
+    "it",
+    "nl",
+    "pl",
+    "pt",
+    "be",
+    "kk",
+    "uz",
+    "ky",
+    "az",
+    "hy",
+    "ka",
+    "tg",
+    "tk",
+    "tt",
+    "ba",
 )
+
+LIVE_TYPING_MODES = ("stable", "inplace")
 
 
 @dataclass
 class ActivationConfig:
     """Activation key settings."""
+
     key: str = "alt_r"  # Right Alt (AltGr); left Alt keeps opening app menus
     scancode: int = 56  # Scancode is informational only; matching uses key name
-    modifiers: list = field(default_factory=list)  # Optional modifiers: ["ctrl"], ["shift"], ["ctrl", "shift"]
-    mode: Literal["push_to_talk", "toggle"] = "push_to_talk"  # Hold to record, release to transcribe
+    modifiers: list = field(default_factory=list)
+    mode: Literal["push_to_talk", "toggle"] = "push_to_talk"
     enabled: bool = True
 
 
 @dataclass
 class EngineConfig:
-    """STT engine settings."""
-    type: Literal["whisper", "nemotron"] = "nemotron"  # Active STT engine (default; Whisper is the optional GPU engine)
-    whisper_model: str = "medium-q5_0"  # ~539MB, translates to English; turbo is recommended with a GPU
-    force_cpu: bool = False  # Force CPU-only mode (ignore GPU) [whisper only]
-    gpu_device: int = -1  # -1=auto-select, 0=first GPU, etc. [whisper only]
-    translate_to_english: bool = False  # Translate to English [whisper only]
-    nemotron_model: str = DEFAULT_NEMOTRON_MODEL  # Nemotron model name
-    nemotron_language: str = "auto"  # Per-stream language for Nemotron
-    live_typing: bool = True  # Type while speaking; Whisper on a GPU only, Nemotron types after
+    """STT engine settings (GigaAM Multilingual v2 on transcribe-cpp)."""
+
+    type: Literal["gigaam"] = "gigaam"
+    model: str = DEFAULT_GIGAAM_MODEL
+    language: str = "auto"  # "auto" or any code in GIGAAM_LANGUAGES
+    force_cpu: bool = False  # Force CPU-only mode even when a Vulkan GPU is present
+    gpu_device: int = -1  # -1 = auto-select first Vulkan GPU, 0/1/... = explicit GPU
+    live_typing: bool = True  # Type while speaking (Vulkan GPU and CPU)
+    live_typing_mode: Literal["stable", "inplace"] = "stable"  # "stable" (0 backspaces) or "inplace"
 
 
 @dataclass
 class OutputConfig:
     """Output settings."""
+
     mode: Literal["injection", "clipboard", "auto"] = "auto"
     sound_effects: bool = True
 
@@ -60,14 +81,16 @@ class OutputConfig:
 @dataclass
 class RecordingConfig:
     """Recording settings."""
+
     max_seconds: int = 300
     sample_rate: int = 16000
-    input_device: str = ""  # Input device name (see AudioRecorder.get_devices); "" = system default
+    input_device: str = ""  # Input device name ("" = system default)
 
 
 @dataclass
 class UIConfig:
     """UI settings."""
+
     overlay_position: list = field(default_factory=lambda: [960, 1000])
     show_on_startup: bool = True
 
@@ -83,16 +106,14 @@ class Config:
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     ui: UIConfig = field(default_factory=UIConfig)
 
-    # Legacy compatibility properties
     @property
     def hotkey(self) -> str:
         """Build hotkey string from activation key and modifiers."""
-        # Keys that need angle brackets (special keys)
         special_keys = {
             "alt", "alt_l", "alt_r", "alt_gr",
             "ctrl", "ctrl_l", "ctrl_r",
             "shift", "shift_l", "shift_r",
-            "cmd", "cmd_l", "cmd_r",
+            "cmd", "cmd_l", "cmd_r", "win", "meta",
             "space", "tab", "enter", "return", "esc", "escape",
             "backspace", "delete", "insert", "home", "end",
             "page_up", "page_down", "caps_lock", "num_lock", "scroll_lock",
@@ -101,64 +122,41 @@ class Config:
             "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
         }
 
-        parts = []
-        # Add modifiers first
-        for mod in self.activation.modifiers:
-            parts.append(f"<{mod}>")
-        # Add main key - wrap in brackets only if it's a special key
+        parts = [f"<{mod}>" for mod in self.activation.modifiers]
         key = self.activation.key.lower()
         if key in special_keys:
             parts.append(f"<{key}>")
         else:
-            # Single characters or other keys don't need brackets
             parts.append(self.activation.key)
         return "+".join(parts)
 
     @property
     def mode(self) -> str:
-        """Legacy mode property for compatibility."""
         return "toggle" if self.activation.mode == "toggle" else "push-to-talk"
 
-    # Note: Can't use @property named 'engine' as it conflicts with EngineConfig attribute
-    # Use engine.type instead for engine name
-
     @property
-    def whisper_model(self) -> str:
-        """Legacy whisper_model property."""
-        return self.engine.whisper_model
+    def model_name(self) -> str:
+        return self.engine.model
 
     @property
     def sample_rate(self) -> int:
-        """Legacy sample_rate property."""
         return self.recording.sample_rate
 
     @property
     def max_recording_seconds(self) -> int:
-        """Legacy max_recording_seconds property."""
         return self.recording.max_seconds
 
     @property
     def output_mode(self) -> str:
-        """Legacy output_mode property."""
         return self.output.mode
 
     @property
     def sound_effects(self) -> bool:
-        """Legacy sound_effects property."""
         return self.output.sound_effects
 
     @classmethod
     def get_config_dir(cls) -> Path:
-        """Get the configuration directory path.
-
-        Uses LOCALAPPDATA on Windows to avoid OneDrive sync issues.
-        Falls back to home directory on other platforms.
-
-        Security: ``CLD_CONFIG_DIR`` override is validated to prevent path
-        traversal. The absoluteness check happens BEFORE ``.resolve()``,
-        because ``Path("foo").resolve()`` is already absolute (it's joined
-        against cwd) and the old post-resolve check accepted everything.
-        """
+        """Get the configuration directory path (%LOCALAPPDATA%\\CLD on Windows)."""
         override = os.environ.get("CLD_CONFIG_DIR")
         if override:
             raw_path = Path(override).expanduser()
@@ -167,9 +165,8 @@ class Config:
             else:
                 override_path = raw_path.resolve()
                 system_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
-                system_dirs = [Path(system_root)]
                 is_system_dir = False
-                for sd in system_dirs:
+                for sd in [Path(system_root)]:
                     try:
                         override_path.relative_to(sd.resolve())
                         is_system_dir = True
@@ -183,25 +180,17 @@ class Config:
                     return override_path
 
         local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            config_dir = Path(local_app_data) / "CLD"
-        else:
-            config_dir = Path.home() / ".cld"
-
+        config_dir = Path(local_app_data) / "CLD" if local_app_data else Path.home() / ".cld"
         config_dir.mkdir(parents=True, exist_ok=True)
         return config_dir
 
     @classmethod
     def get_config_path(cls) -> Path:
-        """Get the configuration file path."""
         return cls.get_config_dir() / "settings.json"
 
     @classmethod
     def load(cls) -> "Config":
-        """Load configuration from file, or return defaults."""
         config_path = cls.get_config_path()
-
-        # Try to load JSON config first
         if config_path.exists():
             try:
                 with open(config_path, "r", encoding="utf-8") as f:
@@ -210,27 +199,16 @@ class Config:
             except Exception:
                 logger.exception("Failed to load config; using defaults")
                 return cls()
-
-        # Return defaults
         return cls()
 
     @classmethod
     def _from_dict(cls, data: dict) -> "Config":
-        """Create Config from dictionary.
-
-        Each section is type-checked independently. A malformed section
-        (e.g. ``"activation": "bad"``) is logged and defaulted in isolation,
-        so one bad key doesn't wipe out every other user setting in the file.
-        """
+        """Create Config from dictionary, migrating legacy Whisper/Nemotron fields."""
         config = cls()
 
         if not isinstance(data, dict):
             logger.warning("Config root is not a dict; using all defaults")
             return config.validate()
-
-        version = data.get("version", 1)
-        if isinstance(version, int) and version < CONFIG_VERSION:
-            logger.info("Migrating config from version %d to %d", version, CONFIG_VERSION)
 
         act = data.get("activation")
         if isinstance(act, dict):
@@ -246,23 +224,19 @@ class Config:
 
         eng = data.get("engine")
         if isinstance(eng, dict):
-            # Handle backwards compatibility: old "device": "cpu" -> new "force_cpu": true
             force_cpu = eng.get("force_cpu", False)
             if not force_cpu and eng.get("device") == "cpu":
                 force_cpu = True
+            # Migrate legacy nemotron_language if compatible with GigaAM
+            language = eng.get("language", eng.get("nemotron_language", config.engine.language))
             config.engine = EngineConfig(
                 type=eng.get("type", config.engine.type),
-                whisper_model=eng.get("whisper_model", config.engine.whisper_model),
+                model=eng.get("model", config.engine.model),
+                language=language,
                 force_cpu=force_cpu,
                 gpu_device=eng.get("gpu_device", config.engine.gpu_device),
-                translate_to_english=eng.get(
-                    "translate_to_english", config.engine.translate_to_english
-                ),
-                nemotron_model=eng.get("nemotron_model", config.engine.nemotron_model),
-                nemotron_language=eng.get(
-                    "nemotron_language", config.engine.nemotron_language
-                ),
                 live_typing=eng.get("live_typing", config.engine.live_typing),
+                live_typing_mode=eng.get("live_typing_mode", config.engine.live_typing_mode),
             )
         elif eng is not None:
             logger.warning("Invalid 'engine' section (type %s); using defaults", type(eng).__name__)
@@ -298,9 +272,8 @@ class Config:
         return config.validate()
 
     def to_dict(self) -> dict:
-        """Convert config to dictionary for JSON serialization."""
         return {
-            "version": self.version,
+            "version": CONFIG_VERSION,
             "activation": asdict(self.activation),
             "engine": asdict(self.engine),
             "output": asdict(self.output),
@@ -309,15 +282,7 @@ class Config:
         }
 
     def save(self) -> bool:
-        """Save configuration to file with retry + inter-process lock.
-
-        Multiple processes (daemon + settings dialog) can race when both
-        save back to the same JSON. We serialize writes with a sidecar
-        lock file held via Windows ``msvcrt.locking`` (exclusive), with a
-        POSIX ``fcntl`` fallback. The lock is best-effort: if the lock
-        module is unavailable we still do the atomic write, which protects
-        against partial files but not against lost-update races.
-        """
+        """Save configuration atomically with inter-process file locking."""
         config_path = self.get_config_path()
         config_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = config_path.with_suffix(config_path.suffix + ".lock")
@@ -326,10 +291,9 @@ class Config:
         locked = False
         try:
             try:
-                # Open with O_RDWR | O_CREAT so we can use msvcrt.locking on Windows.
                 lock_fh = open(lock_path, "a+b")
-            except OSError as e:
-                logger.debug("Could not open config lock file %s: %s", lock_path, e)
+            except OSError as exc:
+                logger.debug("Could not open config lock file %s: %s", lock_path, exc)
 
             if lock_fh is not None:
                 deadline = time.monotonic() + 2.0
@@ -337,16 +301,16 @@ class Config:
                     try:
                         if os.name == "nt":
                             import msvcrt
+
                             msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
-                        else:  # pragma: no cover - non-windows fallback
+                        else:  # pragma: no cover
                             import fcntl
+
                             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                         locked = True
                         break
                     except OSError:
                         time.sleep(0.05)
-                if not locked:
-                    logger.warning("Config save proceeding without inter-process lock")
 
             temp_file = None
             try:
@@ -360,21 +324,14 @@ class Config:
                     temp_file = Path(handle.name)
                     json.dump(self.to_dict(), handle, indent=2)
 
-                max_attempts = 3
                 delays = [0.1, 0.2, 0.4]
-                for attempt in range(max_attempts):
+                for attempt, delay in enumerate(delays):
                     try:
                         os.replace(temp_file, config_path)
                         return True
-                    except (PermissionError, OSError) as e:
-                        if attempt < max_attempts - 1:
-                            logger.debug(
-                                "Config save attempt %d failed with %s, retrying in %.1fs",
-                                attempt + 1,
-                                type(e).__name__,
-                                delays[attempt],
-                            )
-                            time.sleep(delays[attempt])
+                    except (PermissionError, OSError):
+                        if attempt < len(delays) - 1:
+                            time.sleep(delay)
                         else:
                             raise
                 return False
@@ -393,9 +350,11 @@ class Config:
                     try:
                         if os.name == "nt":
                             import msvcrt
+
                             msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
                         else:  # pragma: no cover
                             import fcntl
+
                             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
                     except OSError:
                         pass
@@ -406,120 +365,122 @@ class Config:
 
     def validate(self) -> "Config":
         """Validate and normalize configuration values."""
-        # Default activation key + scancode kept in sync with the dataclass default.
-        if not self.activation.key:
-            default_key = ActivationConfig.key
-            logger.warning("Invalid activation key; defaulting to %r", default_key)
-            self.activation.key = default_key
+        self.version = CONFIG_VERSION
+
+        if not isinstance(self.activation.key, str) or not self.activation.key.strip():
+            self.activation.key = ActivationConfig.key
             self.activation.scancode = ActivationConfig.scancode
+        else:
+            key_aliases = {
+                "left_windows": "cmd_l",
+                "left windows": "cmd_l",
+                "left_win": "cmd_l",
+                "left win": "cmd_l",
+                "right_windows": "cmd_r",
+                "right windows": "cmd_r",
+                "right_win": "cmd_r",
+                "right win": "cmd_r",
+                "windows": "cmd",
+                "win": "cmd",
+                "meta": "cmd",
+            }
+            norm_key = self.activation.key.strip().lower()
+            if norm_key in key_aliases:
+                self.activation.key = key_aliases[norm_key]
 
         if self.activation.mode not in ("push_to_talk", "toggle"):
             logger.warning("Invalid mode '%s'; defaulting to 'push_to_talk'", self.activation.mode)
             self.activation.mode = "push_to_talk"
 
-        # Normalize activation.enabled to bool.
         self.activation.enabled = bool(self.activation.enabled)
 
-        # Filter modifiers to known values and ensure list type.
-        known_mods = {"ctrl", "shift", "alt", "alt_gr", "cmd", "meta", "win"}
+        mod_aliases = {
+            "ctrl": "ctrl",
+            "shift": "shift",
+            "alt": "alt",
+            "alt_gr": "alt",
+            "cmd": "cmd",
+            "meta": "cmd",
+            "win": "cmd",
+        }
+        mod_families = {
+            "ctrl": {"ctrl", "ctrl_l", "ctrl_r"},
+            "shift": {"shift", "shift_l", "shift_r"},
+            "alt": {"alt", "alt_l", "alt_r", "alt_gr"},
+            "cmd": {"cmd", "cmd_l", "cmd_r", "win", "meta"},
+        }
+        key_lower = self.activation.key.lower()
+        redundant_family = next(
+            (fam for fam, members in mod_families.items() if key_lower in members),
+            None,
+        )
+
         if not isinstance(self.activation.modifiers, list):
-            logger.warning("activation.modifiers is not a list; clearing")
             self.activation.modifiers = []
         else:
-            filtered = [m for m in self.activation.modifiers if isinstance(m, str) and m.lower() in known_mods]
-            if len(filtered) != len(self.activation.modifiers):
-                logger.warning(
-                    "Dropped unknown activation.modifiers entries: %s",
-                    [m for m in self.activation.modifiers if m not in filtered],
-                )
+            filtered: list[str] = []
+            for m in self.activation.modifiers:
+                if not isinstance(m, str) or m.lower() not in mod_aliases:
+                    continue
+                canonical = mod_aliases[m.lower()]
+                if canonical == redundant_family:
+                    continue
+                if canonical not in filtered:
+                    filtered.append(canonical)
             self.activation.modifiers = filtered
 
-        # Scancode must be a non-negative int.
         try:
             self.activation.scancode = max(0, int(self.activation.scancode))
         except (TypeError, ValueError):
-            logger.warning("Invalid activation.scancode; resetting to 0")
             self.activation.scancode = 0
 
-        # Validate engine selection.
-        if self.engine.type not in ("whisper", "nemotron"):
-            logger.warning("Invalid engine '%s'; defaulting to 'nemotron'", self.engine.type)
-            self.engine.type = "nemotron"
+        # Migrate legacy "whisper"/"nemotron" configs to "gigaam".
+        if self.engine.type != "gigaam":
+            logger.info("Migrating engine type %r -> 'gigaam'", self.engine.type)
+            self.engine.type = "gigaam"
 
-        # Validate nemotron model name + language (default invalid -> safe).
-        if not isinstance(self.engine.nemotron_model, str) or not self.engine.nemotron_model:
-            logger.warning("Invalid nemotron_model; defaulting to %r", DEFAULT_NEMOTRON_MODEL)
-            self.engine.nemotron_model = DEFAULT_NEMOTRON_MODEL
-        if (
-            not isinstance(self.engine.nemotron_language, str)
-            or self.engine.nemotron_language not in NEMOTRON_LANGUAGES
-        ):
-            logger.warning(
-                "Invalid nemotron_language '%s'; defaulting to 'auto'",
-                self.engine.nemotron_language,
-            )
-            self.engine.nemotron_language = "auto"
+        if not isinstance(self.engine.model, str) or self.engine.model not in GIGAAM_MODELS:
+            self.engine.model = DEFAULT_GIGAAM_MODEL
 
-        # A Whisper model CLD no longer offers (medium and small, dropped in 0.8.3) moves to the default.
-        from cld.model_manager import WHISPER_MODELS
-        if (
-            not isinstance(self.engine.whisper_model, str)
-            or self.engine.whisper_model not in WHISPER_MODELS
-        ):
-            logger.warning(
-                "Unknown whisper_model '%s'; defaulting to %r",
-                self.engine.whisper_model, EngineConfig.whisper_model,
-            )
-            self.engine.whisper_model = EngineConfig.whisper_model
+        if not isinstance(self.engine.language, str) or self.engine.language not in GIGAAM_LANGUAGES:
+            self.engine.language = "auto"
 
-        # Engine booleans + gpu_device range.
         self.engine.force_cpu = bool(self.engine.force_cpu)
-        self.engine.translate_to_english = bool(self.engine.translate_to_english)
         self.engine.live_typing = bool(self.engine.live_typing)
+        if (
+            not isinstance(self.engine.live_typing_mode, str)
+            or self.engine.live_typing_mode not in LIVE_TYPING_MODES
+        ):
+            self.engine.live_typing_mode = "stable"
         try:
             gpu_device = int(self.engine.gpu_device)
         except (TypeError, ValueError):
-            logger.warning("Invalid gpu_device; defaulting to -1 (auto)")
             gpu_device = -1
-        # -1 == auto-select, anything below that is invalid; cap absurd values.
         if gpu_device < -1 or gpu_device > 15:
-            logger.warning("gpu_device %s out of range; defaulting to -1 (auto)", gpu_device)
             gpu_device = -1
         self.engine.gpu_device = gpu_device
 
-        # Validate output.
         if self.output.mode not in ("injection", "clipboard", "auto"):
-            logger.warning("Invalid output_mode '%s'; defaulting to 'auto'", self.output.mode)
             self.output.mode = "auto"
         self.output.sound_effects = bool(self.output.sound_effects)
 
-        # Validate recording.
         try:
             self.recording.max_seconds = int(self.recording.max_seconds)
         except (TypeError, ValueError):
-            logger.warning("Invalid max_seconds; defaulting to 300")
             self.recording.max_seconds = 300
-        if self.recording.max_seconds < 1:
-            logger.warning("max_seconds too low; clamping to 1")
-            self.recording.max_seconds = 1
-        elif self.recording.max_seconds > 600:
-            logger.warning("max_seconds too high; clamping to 600")
-            self.recording.max_seconds = 600
+        self.recording.max_seconds = max(1, min(600, self.recording.max_seconds))
+
         if self.recording.sample_rate != 16000:
-            logger.warning("sample_rate %s not supported; forcing 16000", self.recording.sample_rate)
             self.recording.sample_rate = 16000
         if not isinstance(self.recording.input_device, str):
-            logger.warning("Invalid input_device %r; using system default", self.recording.input_device)
             self.recording.input_device = ""
 
-        # Validate UI overlay position - must be a [int, int] list.
         pos = self.ui.overlay_position
         if (
             not isinstance(pos, list)
             or len(pos) != 2
             or not all(isinstance(v, (int, float)) for v in pos)
         ):
-            logger.warning("Invalid overlay_position %r; resetting", pos)
             self.ui.overlay_position = [960, 1000]
         else:
             self.ui.overlay_position = [int(pos[0]), int(pos[1])]

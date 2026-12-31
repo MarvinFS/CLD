@@ -155,6 +155,7 @@ class STTOverlay:
         self._separator_canvas: Optional[tk.Canvas] = None
         self._timer_label: Optional[tk.Label] = None
         self._status_label: Optional[tk.Label] = None
+        self._preview_text: Optional[tk.Text] = None
         self._gear_btn: Optional[tk.Label] = None
         self._tiny_gear: Optional[tk.Label] = None
         self._main_container: Optional[tk.Frame] = None
@@ -172,6 +173,9 @@ class STTOverlay:
         self._record_start_time: float = 0
         self._audio_levels: list[float] = [0.3] * 32  # 32 frequency bands
         self._state_queue: queue.Queue = queue.Queue()  # Thread-safe state updates
+        self._live_committed: str = ""
+        self._live_tentative: str = ""
+        self._last_queued_live: tuple[str, str] = ("", "")
 
         # Dragging state
         self._drag_x = 0
@@ -180,6 +184,7 @@ class STTOverlay:
 
         # Mode switch protection
         self._mode_switching = False  # Prevent concurrent mode switches
+        self._pending_mode: Optional[str] = None
         self._last_gear_click = 0.0   # Debounce gear clicks
 
         # Power event handling (Windows)
@@ -187,12 +192,11 @@ class STTOverlay:
         self._original_wndproc = None
 
         # Separate position tracking for tiny and normal modes
-        self._tiny_pos_x = 0
-        self._tiny_pos_y = 0
+        self._tiny_pos: Optional[tuple[int, int]] = None
 
         # Window dimensions
         self._normal_width = 300
-        self._normal_height = 80
+        self._normal_height = 102
         self._tiny_width = 120
         self._tiny_height = 40
 
@@ -673,14 +677,43 @@ class STTOverlay:
             bg=self._bg_color,
             highlightthickness=0,
         )
-        self._canvas.pack(pady=(0, 8))
+        self._canvas.pack(pady=(0, 3))
         self._canvas.bind("<Button-1>", self._start_drag)
         self._canvas.bind("<B1-Motion>", self._on_drag)
         self._canvas.bind("<ButtonRelease-1>", self._on_drag_release)
 
+        # Live transcript preview strip (committed in bright white + tentative in muted slate)
+        self._preview_text = tk.Text(
+            self._main_container,
+            height=1,
+            wrap="none",
+            bd=0,
+            padx=0,
+            pady=0,
+            highlightthickness=0,
+            bg=self._bg_color,
+            fg="#e6e6e6",
+            insertbackground=self._bg_color,
+            selectbackground=self._bg_color,
+            selectforeground="#e6e6e6",
+            font=("Segoe UI", 9),
+            cursor="arrow",
+            takefocus=0,
+            state="disabled",
+        )
+        self._preview_text.tag_configure("committed", foreground="#e6e6e6")
+        self._preview_text.tag_configure("tentative", foreground="#7a90a8")
+        self._preview_text.tag_configure("placeholder", foreground="#555555")
+        self._preview_text.pack(fill=tk.X, padx=14, pady=(0, 6))
+        self._preview_text.bind("<Button-1>", self._on_preview_drag_start)
+        self._preview_text.bind("<B1-Motion>", self._on_preview_drag_motion)
+        self._preview_text.bind("<ButtonRelease-1>", self._on_preview_drag_release)
+        self._preview_text.bind("<Button-3>", lambda e: (self._close(), "break")[1])
+
         # Create waveform canvas items once and draw initial idle bars
         self._init_waveform_items()
         self._draw_waveform(idle=True)
+        self._render_live_preview()
 
     def _build_tiny_ui(self):
         """Build the tiny mode UI (Windows Voice Typing style)."""
@@ -937,6 +970,7 @@ class STTOverlay:
         self._tiny_gear = None
         self._timer_label = None
         self._status_label = None
+        self._preview_text = None
         self._gear_btn = None
         self._separator_canvas = None
         self._wave_bars = []
@@ -984,39 +1018,57 @@ class STTOverlay:
 
     def _switch_to_tiny(self):
         """Switch to tiny mode with smooth animation."""
-        if self._mode == self.MODE_TINY or self._mode_switching:
+        if self._hidden:
+            return
+        if self._mode_switching:
+            self._pending_mode = self.MODE_TINY
+            return
+        if self._mode == self.MODE_TINY:
             return
 
         self._mode_switching = True
+        self._pending_mode = None
         self._mode = self.MODE_TINY
         self._save_position_and_clear_ui()
 
-        # Restore tiny position (where user originally placed the tiny overlay)
-        if self._tiny_pos_x != 0 or self._tiny_pos_y != 0:
-            self._pos_x = self._tiny_pos_x
-            self._pos_y = self._tiny_pos_y
+        # Restore tiny position (where user last placed the tiny overlay)
+        if self._tiny_pos is not None:
+            self._pos_x, self._pos_y = self._tiny_pos
 
         # Callback to build UI and apply visual effects
         def after_anim():
+            if not self._root:
+                self._mode_switching = False
+                return
             self._build_tiny_ui()
             self._root.update()
             self._apply_rounded_corners()
             self._enable_shadow()
             self._mode_switching = False
+            pending, self._pending_mode = self._pending_mode, None
+            if pending == self.MODE_NORMAL and not self._hidden:
+                self._switch_to_normal()
+            elif not self._hidden:
+                self._apply_state(self._state)
 
         # Animate to new size at restored position
         self._animate_to_size(self._tiny_width, self._tiny_height, callback=after_anim)
 
     def _switch_to_normal(self):
         """Switch to normal mode with smart directional expansion."""
-        if self._mode == self.MODE_NORMAL or self._mode_switching:
+        if self._hidden:
+            return
+        if self._mode_switching:
+            self._pending_mode = self.MODE_NORMAL
+            return
+        if self._mode == self.MODE_NORMAL:
             return
 
         self._mode_switching = True
+        self._pending_mode = None
 
         # Save tiny position BEFORE switching modes
-        self._tiny_pos_x = self._root.winfo_x()
-        self._tiny_pos_y = self._root.winfo_y()
+        self._tiny_pos = (self._root.winfo_x(), self._root.winfo_y())
 
         self._mode = self.MODE_NORMAL
 
@@ -1033,9 +1085,16 @@ class STTOverlay:
 
         # Animate to new size, then build UI
         def after_anim():
+            if not self._root:
+                self._mode_switching = False
+                return
             self._build_normal_ui()
-            self._apply_state(self._state)
             self._mode_switching = False
+            pending, self._pending_mode = self._pending_mode, None
+            if pending == self.MODE_TINY and self._state == "ready" and not self._hidden:
+                self._switch_to_tiny()
+            elif not self._hidden:
+                self._apply_state(self._state)
 
         self._animate_to_size(self._normal_width, self._normal_height, callback=after_anim)
 
@@ -1067,7 +1126,50 @@ class STTOverlay:
         """Persist overlay position on mouse-up if the overlay moved."""
         if self._drag_moved:
             self._drag_moved = False
+            if self._root and not self._hidden:
+                curr = (self._root.winfo_x(), self._root.winfo_y())
+                if self._mode == self.MODE_TINY:
+                    self._tiny_pos = curr
+                else:
+                    # User moved the expanded overlay; collapse in place rather
+                    # than jumping back to an older pre-drag tiny coordinate.
+                    self._tiny_pos = None
             self._save_overlay_position_now()
+
+    def _on_preview_drag_start(self, event):
+        self._start_drag(event)
+        return "break"
+
+    def _on_preview_drag_motion(self, event):
+        self._on_drag(event)
+        return "break"
+
+    def _on_preview_drag_release(self, event):
+        self._on_drag_release(event)
+        return "break"
+
+    def _render_live_preview(self) -> None:
+        """Render committed + tentative live transcript preview in normal mode."""
+        widget = self._preview_text
+        if widget is None or self._mode == self.MODE_TINY:
+            return
+        try:
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            if self._live_committed or self._live_tentative:
+                if self._live_committed:
+                    widget.insert("end", self._live_committed, "committed")
+                if self._live_tentative:
+                    sep = " " if self._live_committed else ""
+                    widget.insert("end", f"{sep}{self._live_tentative}", "tentative")
+                widget.see("end")
+            elif self._state == "recording" and (
+                self._config is None or self._config.engine.live_typing
+            ):
+                widget.insert("end", "Listening...", "placeholder")
+            widget.configure(state="disabled")
+        except Exception:
+            logger.debug("Failed to render live transcript preview", exc_info=True)
 
     def _init_waveform_items(self) -> None:
         """Create the 32 waveform bar items and idle center line once."""
@@ -1183,8 +1285,9 @@ class STTOverlay:
 
             # Update bars with real spectrum data - each bar is independent
             for i in range(32):
+                band = spectrum[i] if spectrum and i < len(spectrum) else 0.0
                 # Smooth transition: 70% new, 30% old for responsive feel
-                self._audio_levels[i] = 0.7 * spectrum[i] + 0.3 * self._audio_levels[i]
+                self._audio_levels[i] = 0.7 * band + 0.3 * self._audio_levels[i]
                 # Clamp to valid range
                 self._audio_levels[i] = max(0.03, min(1.0, self._audio_levels[i]))
 
@@ -1218,12 +1321,29 @@ class STTOverlay:
         except Exception:
             pass
 
+    def set_live_text(self, committed: str, tentative: str = "") -> None:
+        """Queue a live transcript preview update (thread-safe, deduplicated)."""
+        pair = (committed or "", tentative or "")
+        if pair == self._last_queued_live:
+            return
+        self._last_queued_live = pair
+        try:
+            self._state_queue.put_nowait(("live_text", pair[0], pair[1]))
+        except Exception:
+            pass
+
     def process_queue(self):
-        """Process pending state updates (call from main thread)."""
+        """Process pending state and live preview updates (call from main thread)."""
         try:
             while True:
-                state = self._state_queue.get_nowait()
-                self._apply_state(state)
+                item = self._state_queue.get_nowait()
+                if isinstance(item, tuple) and item and item[0] == "live_text":
+                    self._live_committed = item[1]
+                    self._live_tentative = item[2]
+                    if not self._hidden:
+                        self._render_live_preview()
+                else:
+                    self._apply_state(item)
         except queue.Empty:
             pass
 
@@ -1243,6 +1363,20 @@ class STTOverlay:
             self._root.after_cancel(self._collapse_id)
             self._collapse_id = None
 
+        # While hidden off-screen (+32000,+32000), track state and timer only;
+        # never resize/animate or the geometry update teleports onto the screen.
+        if state == "recording" and prev_state != "recording":
+            self._live_committed = ""
+            self._live_tentative = ""
+            self._last_queued_live = ("", "")
+
+        if self._hidden:
+            if state == "recording" and prev_state != "recording":
+                self._record_start_time = time.time()
+            elif state not in ("recording", "transcribing"):
+                self._record_start_time = 0
+            return
+
         # Auto-expand from tiny mode when recording starts
         if state == "recording" and self._mode == self.MODE_TINY:
             self._switch_to_normal()
@@ -1261,6 +1395,7 @@ class STTOverlay:
                 self._status_label.config(text="Recording", fg=self._green)
             if self._timer_label:
                 self._timer_label.config(fg="#ffffff")
+            self._render_live_preview()
             self._animate()
 
         elif state == "transcribing":
@@ -1268,6 +1403,7 @@ class STTOverlay:
                 self._status_label.config(text="Transcribing", fg=self._amber)
             if self._timer_label:
                 self._timer_label.config(fg=self._timer_color)
+            self._render_live_preview()
             self._animate()
 
         elif state == "error":
@@ -1277,6 +1413,7 @@ class STTOverlay:
                 self._timer_label.config(fg=self._timer_color)
             self._draw_waveform(idle=True)
             self._update_timer()
+            self._render_live_preview()
 
         else:  # ready
             if self._status_label:
@@ -1286,6 +1423,7 @@ class STTOverlay:
             self._record_start_time = 0
             self._draw_waveform(idle=True)
             self._update_timer()
+            self._render_live_preview()
             # Auto-collapse to tiny mode after 2 seconds in ready state
             if prev_state in ("recording", "transcribing") and self._mode == self.MODE_NORMAL:
                 self._collapse_id = self._root.after(2000, self._auto_collapse_to_tiny)
@@ -1294,6 +1432,9 @@ class STTOverlay:
         """Auto-collapse to tiny mode if still in ready state."""
         self._collapse_id = None
         if self._state == "ready" and self._mode == self.MODE_NORMAL:
+            self._live_committed = ""
+            self._live_tentative = ""
+            self._last_queued_live = ("", "")
             self._switch_to_tiny()
 
     def show(self):
@@ -1322,6 +1463,7 @@ class STTOverlay:
             else:
                 self._root.geometry(f"{self._normal_width}x{self._normal_height}+{x}+{y}")
             self._root.lift()
+            self._apply_state(self._state)
 
     def reset_position(self):
         """Reset overlay to center-screen position."""
@@ -1340,6 +1482,7 @@ class STTOverlay:
 
         self._pos_x = x
         self._pos_y = y
+        self._tiny_pos = None
         self._root.geometry(f"{w}x{h}+{x}+{y}")
 
         # Save reset position

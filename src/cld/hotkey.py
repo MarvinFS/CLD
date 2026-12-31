@@ -73,6 +73,7 @@ class HotkeyListener:
         self._use_specific_alt = any(x in hotkey_lower for x in ["alt_gr", "alt_r", "alt_l"])
         self._use_specific_ctrl = any(x in hotkey_lower for x in ["ctrl_r", "ctrl_l"])
         self._use_specific_shift = any(x in hotkey_lower for x in ["shift_r", "shift_l"])
+        self._use_specific_cmd = any(x in hotkey_lower for x in ["cmd_r", "cmd_l"])
 
         if not _PYNPUT_AVAILABLE:
             message = "pynput unavailable; hotkeys cannot be registered"
@@ -137,6 +138,16 @@ class HotkeyListener:
             "shift_l": "shift_l",
             "right_shift": "shift_r",
             "left_shift": "shift_l",
+            "cmd_r": "cmd_r",
+            "cmd_l": "cmd_l",
+            "right_windows": "cmd_r",
+            "left_windows": "cmd_l",
+            "right_win": "cmd_r",
+            "left_win": "cmd_l",
+            "windows": "cmd",
+            "win": "cmd",
+            "meta": "cmd",
+            "cmd": "cmd",
             "space": "space",
             "tab": "tab",
             "enter": "enter",
@@ -170,6 +181,13 @@ class HotkeyListener:
             "alt": "<alt>",
             "cmd": "<cmd>",
             "command": "<cmd>",
+            "win": "<cmd>",
+            "windows": "<cmd>",
+            "meta": "<cmd>",
+            "left_windows": "<cmd_l>",
+            "right_windows": "<cmd_r>",
+            "left_win": "<cmd_l>",
+            "right_win": "<cmd_r>",
             "space": "<space>",
             "enter": "<enter>",
             "return": "<enter>",
@@ -279,11 +297,14 @@ class HotkeyListener:
         # Handle KeyCode objects with virtual key codes
         if hasattr(key, "vk") and key.vk is not None:
             # Map Windows VK codes to keyboard.Key for special keys
-            # Use specific variants if hotkey requires them
+            # Use specific variants if hotkey requires them.
+            # On Windows, physical Right Alt reports Key.alt_r on US layouts and
+            # Key.alt_gr (or VK_RMENU=165) on AltGr layouts; canonicalize both to
+            # Key.alt_r so <alt_r> and <alt_gr> match reliably across layouts.
             if self._use_specific_alt:
                 vk_alt_map = {
                     164: keyboard.Key.alt_l,   # VK_LMENU (left alt)
-                    165: getattr(keyboard.Key, "alt_gr", keyboard.Key.alt_r),  # VK_RMENU (right alt / alt_gr)
+                    165: keyboard.Key.alt_r,   # VK_RMENU (right alt / alt_gr)
                 }
             else:
                 vk_alt_map = {
@@ -313,6 +334,17 @@ class HotkeyListener:
                     161: keyboard.Key.shift,   # VK_RSHIFT -> generic shift
                 }
 
+            if self._use_specific_cmd:
+                vk_cmd_map = {
+                    91: keyboard.Key.cmd_l,    # VK_LWIN
+                    92: keyboard.Key.cmd_r,    # VK_RWIN
+                }
+            else:
+                vk_cmd_map = {
+                    91: keyboard.Key.cmd,      # VK_LWIN -> generic cmd
+                    92: keyboard.Key.cmd,      # VK_RWIN -> generic cmd
+                }
+
             vk_special_map = {
                 32: keyboard.Key.space,      # VK_SPACE
                 13: keyboard.Key.enter,      # VK_RETURN
@@ -321,6 +353,7 @@ class HotkeyListener:
                 **vk_alt_map,
                 **vk_ctrl_map,
                 **vk_shift_map,
+                **vk_cmd_map,
             }
             if key.vk in vk_special_map:
                 return vk_special_map[key.vk]
@@ -373,12 +406,14 @@ class HotkeyListener:
             if key in alt_keys:
                 if not self._use_specific_alt:
                     return keyboard.Key.alt
-                # Keep specific variant - but note that alt_r and alt_gr
-                # may need special handling on some keyboards
+                if hasattr(keyboard.Key, "alt_gr") and key == keyboard.Key.alt_gr:
+                    return keyboard.Key.alt_r
                 return key
 
             if key in (keyboard.Key.cmd_l, keyboard.Key.cmd_r):
-                return keyboard.Key.cmd
+                if not self._use_specific_cmd:
+                    return keyboard.Key.cmd
+                return key
 
         return key
 
@@ -392,12 +427,13 @@ class HotkeyListener:
         """
         if data.dwExtraInfo == CLD_INPUT_TAG:
             return False
+        listener = self._listener
         if msg in (_WM_KEYUP, _WM_SYSKEYUP):
             self._held_vks.discard(data.vkCode)
         elif data.vkCode not in self._held_vks:
             self._held_vks.add(data.vkCode)
-        elif self.suppress_repeats:
-            self._listener.suppress_event()
+        elif self.suppress_repeats and listener is not None:
+            listener.suppress_event()
         return True
 
     def _on_press(self, key):

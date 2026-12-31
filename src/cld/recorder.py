@@ -374,7 +374,7 @@ class AudioRecorder:
 
         if audio is None:
             return None
-        return np.squeeze(audio)
+        return audio.reshape(-1)
 
     def switch_device(self, device: Optional[str]) -> None:
         """Move the open stream to another input device (None = system default).

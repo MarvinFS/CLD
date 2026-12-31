@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 470" width="820" height="470" role="img" aria-labelledby="title desc">
+  <title id="title">CLD Speech Recognition Benchmark - Word Error Rate (WER %)</title>
+  <desc id="desc">Word error rate comparison showing GigaAM Multilingual v2 outperforming Parakeet v3, Whisper Large v3 Turbo, Whisper Medium, TinyASR, and Nemotron 3.5 across Russian far-field, Russian FLEURS, and English FLEURS benchmarks.</desc>
+  <style>
+    .bg { fill: #14171c; stroke: #2b313a; stroke-width: 1.5; }
+    .h1 { font: 600 16px 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; fill: #f0f3f6; }
+    .sub { font: 400 12px 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; fill: #9aa4b2; }
+    .sec { font: 600 13px 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; fill: #d5dce6; }
+    .lbl { font: 500 12px 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; fill: #c9d1d9; }
+    .lbl-win { font: 700 12px 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; fill: #56d364; }
+    .num { font: 600 12px Consolas, 'SFMono-Regular', Menlo, monospace; fill: #e6edf3; }
+    .num-win { font: 700 12px Consolas, 'SFMono-Regular', Menlo, monospace; fill: #56d364; }
+    .track { fill: #21262d; }
+    .foot { font: 400 11px 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; fill: #7d8590; }
+  </style>
+
+  <rect class="bg" x="1" y="1" width="818" height="468" rx="12"/>
+
+  <text class="h1" x="28" y="34">Local Speech Model Benchmark - Word Error Rate (WER %, lower is better)</text>
+  <text class="sub" x="28" y="54">A/B test across 155 clips (21.8 min) on Windows 11 - auto language detection unless noted</text>
+
+  <!-- Left column: Noisy room mics (Golos Far-Field) -->
+  <text class="sec" x="28" y="88">Noisy Room Mics (Golos Far-Field RU)</text>
+
+  <!-- Row 1 -->
+  <text class="lbl-win" x="28" y="116">GigaAM v2 Q5_K_M</text>
+  <rect class="track" x="175" y="104" width="175" height="14" rx="4"/>
+  <rect fill="#2ea043" x="175" y="104" width="25" height="14" rx="4"/>
+  <text class="num-win" x="358" y="116">2.7%</text>
+
+  <!-- Row 2 -->
+  <text class="lbl" x="28" y="146">Parakeet v3 INT8</text>
+  <rect class="track" x="175" y="134" width="175" height="14" rx="4"/>
+  <rect fill="#388bfd" x="175" y="134" width="56" height="14" rx="4"/>
+  <text class="num" x="358" y="146">6.0%</text>
+
+  <!-- Row 3 -->
+  <text class="lbl" x="28" y="176">Whisper Turbo Q5</text>
+  <rect class="track" x="175" y="164" width="175" height="14" rx="4"/>
+  <rect fill="#d29922" x="175" y="164" width="119" height="14" rx="4"/>
+  <text class="num" x="358" y="176">12.8%</text>
+
+  <!-- Row 4 -->
+  <text class="lbl" x="28" y="206">Nemotron 3.5 INT8</text>
+  <rect class="track" x="175" y="194" width="175" height="14" rx="4"/>
+  <rect fill="#6e7681" x="175" y="194" width="131" height="14" rx="4"/>
+  <text class="num" x="358" y="206">14.1%</text>
+
+  <!-- Row 5 -->
+  <text class="lbl" x="28" y="236">TinyASR INT4 (32M)</text>
+  <rect class="track" x="175" y="224" width="175" height="14" rx="4"/>
+  <rect fill="#6e7681" x="175" y="224" width="168" height="14" rx="4"/>
+  <text class="num" x="358" y="236">18.1%</text>
+
+  <!-- Row 6 -->
+  <text class="lbl" x="28" y="266">Whisper Medium Q5</text>
+  <rect class="track" x="175" y="254" width="175" height="14" rx="4"/>
+  <rect fill="#6e7681" x="175" y="254" width="175" height="14" rx="4"/>
+  <text class="num" x="358" y="266">18.8%</text>
+
+  <!-- Right column: Clean Russian FLEURS -->
+  <text class="sec" x="430" y="88">Clean Speech - Russian FLEURS</text>
+
+  <text class="lbl-win" x="430" y="116">GigaAM v2 Q5_K_M</text>
+  <rect class="track" x="577" y="104" width="175" height="14" rx="4"/>
+  <rect fill="#2ea043" x="577" y="104" width="43" height="14" rx="4"/>
+  <text class="num-win" x="760" y="116">3.9%</text>
+
+  <text class="lbl" x="430" y="146">Whisper Turbo Q5</text>
+  <rect class="track" x="577" y="134" width="175" height="14" rx="4"/>
+  <rect fill="#d29922" x="577" y="134" width="51" height="14" rx="4"/>
+  <text class="num" x="760" y="146">4.6%</text>
+
+  <text class="lbl" x="430" y="176">Parakeet v3 INT8</text>
+  <rect class="track" x="577" y="164" width="175" height="14" rx="4"/>
+  <rect fill="#388bfd" x="577" y="164" width="65" height="14" rx="4"/>
+  <text class="num" x="760" y="176">5.9%</text>
+
+  <text class="lbl" x="430" y="206">Whisper Medium Q5</text>
+  <rect class="track" x="577" y="194" width="175" height="14" rx="4"/>
+  <rect fill="#6e7681" x="577" y="194" width="94" height="14" rx="4"/>
+  <text class="num" x="760" y="206">8.5%</text>
+
+  <text class="lbl" x="430" y="236">TinyASR (pinned)</text>
+  <rect class="track" x="577" y="224" width="175" height="14" rx="4"/>
+  <rect fill="#6e7681" x="577" y="224" width="106" height="14" rx="4"/>
+  <text class="num" x="760" y="236">9.6%</text>
+
+  <text class="lbl" x="430" y="266">Nemotron 3.5 INT8</text>
+  <rect class="track" x="577" y="254" width="175" height="14" rx="4"/>
+  <rect fill="#6e7681" x="577" y="254" width="166" height="14" rx="4"/>
+  <text class="num" x="760" y="266">15.1%</text>
+
+  <!-- Divider -->
+  <line x1="28" y1="294" x2="792" y2="294" stroke="#2b313a" stroke-width="1"/>
+
+  <!-- Bottom strip: English FLEURS + LibriSpeech test-other -->
+  <text class="sec" x="28" y="320">English FLEURS</text>
+
+  <text class="lbl-win" x="28" y="346">GigaAM v2 Q5_K_M</text>
+  <rect class="track" x="175" y="334" width="175" height="13" rx="4"/>
+  <rect fill="#2ea043" x="175" y="334" width="89" height="13" rx="4"/>
+  <text class="num-win" x="358" y="345">5.1%</text>
+
+  <text class="lbl" x="28" y="372">Whisper Turbo Q5</text>
+  <rect class="track" x="175" y="360" width="175" height="13" rx="4"/>
+  <rect fill="#d29922" x="175" y="360" width="94" height="13" rx="4"/>
+  <text class="num" x="358" y="371">5.4%</text>
+
+  <text class="lbl" x="28" y="398">Parakeet v3 INT8</text>
+  <rect class="track" x="175" y="386" width="175" height="13" rx="4"/>
+  <rect fill="#388bfd" x="175" y="386" width="107" height="13" rx="4"/>
+  <text class="num" x="358" y="397">6.2%</text>
+
+  <text class="lbl" x="28" y="424">Nemotron 3.5 INT8</text>
+  <rect class="track" x="175" y="412" width="175" height="13" rx="4"/>
+  <rect fill="#6e7681" x="175" y="412" width="175" height="13" rx="4"/>
+  <text class="num" x="358" y="423">10.0%</text>
+
+  <!-- Bottom right: Speed & cold load summary box -->
+  <text class="sec" x="430" y="320">GigaAM v2 Q5_K_M Runtime Profile (556 MB)</text>
+  <rect x="430" y="332" width="362" height="94" rx="8" fill="#1b2028" stroke="#2b313a" stroke-width="1"/>
+  <text class="lbl" x="446" y="355">Vulkan GPU (RTX 4090):</text>
+  <text class="num-win" x="620" y="355">22.9x RT  (174 ms / 5s)</text>
+  <text class="lbl" x="446" y="379">CPU fallback (8-core):</text>
+  <text class="num" x="620" y="379">14.6x RT  (366 ms / 5s)</text>
+  <text class="lbl" x="446" y="403">Cold load &amp; silence:</text>
+  <text class="num" x="620" y="403">41 ms CPU | 0/10 noise</text>
+
+  <text class="foot" x="28" y="452">Evaluated against 10+ open models (including Cohere 2, Qwen3-ASR, SenseVoice, Moonshine, Whisper, Parakeet v3, TinyASR, Nemotron 3.5).</text>
+</svg>

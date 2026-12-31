@@ -6,21 +6,16 @@ import argparse
 import logging
 import os
 import shutil
-import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Sequence
 
 from cld.config import Config
-from cld.daemon import is_daemon_running
+from cld.daemon import _spawn_background, is_daemon_running
 from cld.engine_factory import build_engine
 from cld.errors import EngineError, HotkeyError
 from cld.hotkey import HotkeyListener
 from cld.recorder import AudioRecorder, get_sounddevice_import_error
-
-
-from cld.runtime import is_frozen as _is_frozen  # noqa: E402
 
 
 def _get_plugin_root() -> Path:
@@ -196,21 +191,10 @@ def _ensure_engine_ready(config: Config, skip_model_download: bool) -> bool:
         return False
 
     if not engine.is_available():
-        if config.engine.type == "whisper":
-            _print_error(
-                "Whisper dependencies missing (pywhispercpp). Run: "
-                f"{_dependency_hint()} (or build-scripts\\build_vulkan.bat for Vulkan GPU support)"
-            )
-        elif config.engine.type == "nemotron":
-            _print_error(
-                "Nemotron dependencies missing (onnxruntime). Run: "
-                f"{_dependency_hint()}"
-            )
-        else:
-            _print_error(
-                "STT engine dependencies missing. Run: "
-                f"{_dependency_hint()}"
-            )
+        _print_error(
+            "GigaAM engine dependencies missing (transcribe-cpp). Run: "
+            f"{_dependency_hint()}"
+        )
         return False
 
     # Model presence is intentionally NOT checked here - the daemon first-run
@@ -224,55 +208,12 @@ def _spawn_daemon(plugin_root: Path) -> bool:
         _print_info("Daemon already running.")
         return True
 
-    log_file = Config.get_config_dir() / "daemon.log"
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_plugin_root_env(plugin_root)
+    if _spawn_background(enable_overlay=True):
+        _print_info("Daemon started.")
+        return True
 
-    env = os.environ.copy()
-    env.setdefault("CLAUDE_PLUGIN_ROOT", str(plugin_root))
-
-    # Detect if running as frozen exe (PyInstaller or Nuitka)
-    if _is_frozen():
-        # In Nuitka, sys.executable points to python.exe, not the main exe
-        main_mod = sys.modules.get("__main__", None)
-        if main_mod and hasattr(main_mod, "__compiled__"):
-            # Nuitka: get exe path from sys.argv[0]
-            exe_path = sys.argv[0] if sys.argv else sys.executable
-        else:
-            # PyInstaller: sys.executable is the exe
-            exe_path = sys.executable
-        cmd = [exe_path, "daemon", "run", "--overlay"]
-    else:
-        cmd = [sys.executable, "-m", "cld.daemon", "run", "--overlay"]
-
-    creationflags = 0
-    if os.name == "nt":
-        creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        # Keep window station intact for pynput hooks and Tkinter overlay
-        creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
-    try:
-        with open(log_file, "a", encoding="utf-8") as log_handle:
-            subprocess.Popen(
-                cmd,
-                cwd=str(plugin_root),
-                env=env,
-                stdout=log_handle,
-                stderr=log_handle,
-                stdin=subprocess.DEVNULL,
-                start_new_session=os.name != "nt",
-                creationflags=creationflags,
-            )
-    except Exception:
-        logging.getLogger(__name__).exception("Failed to start daemon")
-        return False
-
-    for _ in range(30):
-        if is_daemon_running():
-            _print_info("Daemon started.")
-            return True
-        time.sleep(0.1)
-
-    _print_warn(f"Daemon start not confirmed. Check logs: {log_file}")
+    _print_warn("Daemon start not confirmed.")
     _print_warn("Run 'cld start' to retry.")
     return False
 

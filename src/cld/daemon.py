@@ -545,11 +545,11 @@ def stop_daemon():
         except Exception:
             pass
 
-    # Last resort: kill by image name (catches frozen exe processes)
+    # Last resort: kill by image name (catches frozen exe processes), excluding self
     if is_daemon_running():
         try:
             subprocess.run(
-                ["taskkill", "/IM", "CLD.exe", "/F"],
+                ["taskkill", "/IM", "CLD.exe", "/FI", f"PID ne {os.getpid()}", "/F"],
                 capture_output=True,
                 timeout=5,
             )
